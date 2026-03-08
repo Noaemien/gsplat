@@ -1447,7 +1447,14 @@ if __name__ == "__main__":
         "mcvd": (
             "Gaussian splatting training using multi-view consistent densification and pruning (VCD+VCP).",
             Config(
-                strategy=MCVDStrategy(verbose=True),
+                max_steps=7_000,
+                eval_steps=[7_000],
+                save_steps=[7_000],
+                ply_steps=[7_000],
+                strategy=MCVDStrategy(
+                    verbose=True,
+                    refine_stop_iter=5_000,
+                ),
             ),
         ),
     }
