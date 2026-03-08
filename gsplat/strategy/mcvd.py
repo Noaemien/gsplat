@@ -230,109 +230,111 @@ class MCVDStrategy(Strategy):
         # Sample K random training views
         indices = torch.randperm(len(runner.trainset))[:K].tolist()
 
+        # Prefetch all K views
+        views: List[Dict[str, Any]] = [runner.trainset[idx] for idx in indices]
+
+        # Check if all views share the same resolution for batching
+        sizes = [(v["image"].shape[0], v["image"].shape[1]) for v in views]
+        can_batch = len(set(sizes)) == 1
+
+        # Prepare Gaussian params once
+        quats_norm = F.normalize(params["quats"], dim=-1)
+        scales_exp = torch.exp(params["scales"])
+        opacities_sig = torch.sigmoid(params["opacities"].flatten())
+        colors = (
+            torch.cat(
+                [params["sh0"], params.get("shN", params.get("colors", torch.zeros(N, 0, 3, device=device)))],
+                dim=1,
+            ) if "sh0" in params else params["colors"]
+        )
+        sh_degree = runner.cfg.sh_degree if hasattr(runner.cfg, "sh_degree") else None
+        has_app_module = hasattr(runner, "app_module") and runner.app_module is not None
+
         importance_scores = torch.zeros(N, device=device)
         vcp_scores = torch.zeros(N, device=device)
 
-        for idx in indices:
-            data = runner.trainset[idx]
-            gt_image = data["image"].to(device).float()  # [H, W, 3]
-            camtoworlds = data["camtoworld"].to(device).unsqueeze(0)  # [1, 4, 4]
-            Ks_cam = data["K"].to(device).unsqueeze(0)  # [1, 3, 3]
-            H, W = gt_image.shape[:2]
+        if can_batch and not has_app_module:
+            # --- Batched path: single rasterization call for all K views ---
+            H, W = sizes[0]
+            gt_images = torch.stack(
+                [v["image"].to(device).float() for v in views]
+            )  # [K, H, W, 3]
+            camtoworlds = torch.stack(
+                [v["camtoworld"].to(device) for v in views]
+            )  # [K, 4, 4]
+            Ks_cam = torch.stack(
+                [v["K"].to(device) for v in views]
+            )  # [K, 3, 3]
+            viewmats = torch.linalg.inv(camtoworlds)  # [K, 4, 4]
 
-            # Render with current Gaussians
             renders, _, render_info = rasterization(
                 means=params["means"],
-                quats=F.normalize(params["quats"], dim=-1),
-                scales=torch.exp(params["scales"]),
-                opacities=torch.sigmoid(params["opacities"].flatten()),
-                colors=torch.cat(
-                    [params["sh0"], params.get("shN", params.get("colors", torch.zeros(N, 0, 3, device=device)))],
-                    dim=1,
-                ) if "sh0" in params else params["colors"],
-                viewmats=torch.linalg.inv(camtoworlds),
+                quats=quats_norm,
+                scales=scales_exp,
+                opacities=opacities_sig,
+                colors=colors,
+                viewmats=viewmats,
                 Ks=Ks_cam,
                 width=W,
                 height=H,
-                sh_degree=runner.cfg.sh_degree if hasattr(runner.cfg, "sh_degree") else None,
+                sh_degree=sh_degree,
                 absgrad=False,
                 packed=False,
             )
-            rendered = renders[0]  # [H, W, 3]
+            # renders: [K, H, W, 3], render_info keys: [K, N, ...]
+            all_means2d = render_info[self.key_for_gradient]  # [K, N, 2]
+            all_radii = render_info["radii"]  # [K, N, 2]
 
-            # Apply bilateral grid correction if available
-            if hasattr(runner, "app_module") and runner.app_module is not None:
-                try:
-                    rendered = runner.app_module(
-                        rendered.unsqueeze(0).permute(0, 3, 1, 2),
-                        torch.tensor([idx], device=device),
-                    ).permute(0, 2, 3, 1).squeeze(0)
-                except (RuntimeError, ValueError) as exc:
-                    if self.verbose:
-                        print(f"Warning: bilateral grid correction failed, using raw render: {exc}")
+            # Score each view (lightweight per-view loop)
+            for k in range(K):
+                rendered = renders[k]  # [H, W, 3]
+                gt_image = gt_images[k]
 
-            # --- VCD: compute importance score ---
-            # L1 residual per pixel, averaged across channels
-            residual = (rendered - gt_image).abs().mean(dim=-1)  # [H, W]
-
-            # Min-max normalize to [0, 1]
-            r_min, r_max = residual.min(), residual.max()
-            if r_max - r_min > 1e-8:
-                loss_map = (residual - r_min) / (r_max - r_min)
-            else:
-                loss_map = torch.zeros_like(residual)
-
-            # Binarize
-            mask = (loss_map > self.tau_binarize).float()  # [H, W]
-
-            # Per-Gaussian: use means2d + radii to get AABB overlap with mask
-            # packed=False guarantees [C, N, ...] shape
-            means2d = render_info[self.key_for_gradient][0]  # [N, 2]
-            radii = render_info["radii"][0]  # [N, 2] or [N]
-            if radii.dim() == 2:
-                radii_max = radii.max(dim=-1).values  # [N]
-            else:
-                radii_max = radii
-
-            visible = radii_max > 0
-            if visible.any():
-                vis_means = means2d[visible]  # [V, 2]
-                vis_radii = radii_max[visible]  # [V]
-
-                # AABB crop for each visible Gaussian
-                x_min = (vis_means[:, 0] - vis_radii).clamp(min=0).long()
-                x_max = (vis_means[:, 0] + vis_radii).clamp(max=W - 1).long()
-                y_min = (vis_means[:, 1] - vis_radii).clamp(min=0).long()
-                y_max = (vis_means[:, 1] + vis_radii).clamp(max=H - 1).long()
-
-                # Sum mask pixels in each Gaussian's AABB using integral image
-                integral = mask.cumsum(dim=0).cumsum(dim=1)
-                integral = F.pad(integral, (1, 0, 1, 0))  # [H+1, W+1]
-                # SAT lookup: sum(rect) = I[y1,x1] - I[y0,x1] - I[y1,x0] + I[y0,x0]
-                x1 = (x_max + 1).clamp(max=W)
-                y1 = (y_max + 1).clamp(max=H)
-                counts = (
-                    integral[y1, x1]
-                    - integral[y_min, x1]
-                    - integral[y1, x_min]
-                    + integral[y_min, x_min]
+                importance_scores, vcp_scores = self._score_view(
+                    rendered, gt_image, all_means2d[k], all_radii[k],
+                    H, W, N, importance_scores, vcp_scores,
                 )
+        else:
+            # --- Serial path: one rasterization per view (mixed resolutions or app_module) ---
+            for k, idx in enumerate(indices):
+                data = views[k]
+                gt_image = data["image"].to(device).float()
+                camtoworlds = data["camtoworld"].to(device).unsqueeze(0)
+                Ks_cam = data["K"].to(device).unsqueeze(0)
+                H, W = gt_image.shape[:2]
 
-                importance_scores[visible] += counts
+                renders, _, render_info = rasterization(
+                    means=params["means"],
+                    quats=quats_norm,
+                    scales=scales_exp,
+                    opacities=opacities_sig,
+                    colors=colors,
+                    viewmats=torch.linalg.inv(camtoworlds),
+                    Ks=Ks_cam,
+                    width=W,
+                    height=H,
+                    sh_degree=sh_degree,
+                    absgrad=False,
+                    packed=False,
+                )
+                rendered = renders[0]
 
-            # --- VCP: compute photometric error score ---
-            l1_loss = (rendered - gt_image).abs().mean()
-            # Compute SSIM (requires [B, C, H, W] format)
-            rendered_bchw = rendered.unsqueeze(0).permute(0, 3, 1, 2)
-            gt_bchw = gt_image.unsqueeze(0).permute(0, 3, 1, 2)
-            ssim_val = self._compute_ssim(rendered_bchw, gt_bchw)
-            photo_error = (
-                (1.0 - self.vcp_lambda) * l1_loss
-                + self.vcp_lambda * (1.0 - ssim_val)
-            )
+                if has_app_module:
+                    try:
+                        rendered = runner.app_module(
+                            rendered.unsqueeze(0).permute(0, 3, 1, 2),
+                            torch.tensor([idx], device=device),
+                        ).permute(0, 2, 3, 1).squeeze(0)
+                    except (RuntimeError, ValueError) as exc:
+                        if self.verbose:
+                            print(f"Warning: bilateral grid correction failed, using raw render: {exc}")
 
-            if visible.any():
-                vcp_scores[visible] += counts * photo_error
+                importance_scores, vcp_scores = self._score_view(
+                    rendered, gt_image,
+                    render_info[self.key_for_gradient][0],
+                    render_info["radii"][0],
+                    H, W, N, importance_scores, vcp_scores,
+                )
 
         # Average importance across views
         importance_scores /= K
@@ -412,6 +414,75 @@ class MCVDStrategy(Strategy):
                         f"Step {step}: VCP — {n_prune} pruned. "
                         f"Now {len(params['means'])} GSs."
                     )
+
+    def _score_view(
+        self,
+        rendered: Tensor,
+        gt_image: Tensor,
+        means2d: Tensor,
+        radii: Tensor,
+        H: int,
+        W: int,
+        N: int,
+        importance_scores: Tensor,
+        vcp_scores: Tensor,
+    ) -> Tuple[Tensor, Tensor]:
+        """Score a single view for VCD importance and VCP photometric error."""
+        # --- VCD: compute importance score ---
+        residual = (rendered - gt_image).abs().mean(dim=-1)  # [H, W]
+
+        r_min, r_max = residual.min(), residual.max()
+        if r_max - r_min > 1e-8:
+            loss_map = (residual - r_min) / (r_max - r_min)
+        else:
+            loss_map = torch.zeros_like(residual)
+
+        mask = (loss_map > self.tau_binarize).float()  # [H, W]
+
+        # Per-Gaussian AABB overlap with mask
+        if radii.dim() == 2:
+            radii_max = radii.max(dim=-1).values
+        else:
+            radii_max = radii
+
+        visible = radii_max > 0
+        counts = None
+        if visible.any():
+            vis_means = means2d[visible]
+            vis_radii = radii_max[visible]
+
+            x_min = (vis_means[:, 0] - vis_radii).clamp(min=0).long()
+            x_max = (vis_means[:, 0] + vis_radii).clamp(max=W - 1).long()
+            y_min = (vis_means[:, 1] - vis_radii).clamp(min=0).long()
+            y_max = (vis_means[:, 1] + vis_radii).clamp(max=H - 1).long()
+
+            integral = mask.cumsum(dim=0).cumsum(dim=1)
+            integral = F.pad(integral, (1, 0, 1, 0))
+            x1 = (x_max + 1).clamp(max=W)
+            y1 = (y_max + 1).clamp(max=H)
+            counts = (
+                integral[y1, x1]
+                - integral[y_min, x1]
+                - integral[y1, x_min]
+                + integral[y_min, x_min]
+            )
+
+            importance_scores[visible] += counts
+
+        # --- VCP: compute photometric error score ---
+        l1_loss = (rendered - gt_image).abs().mean()
+        rendered_bchw = rendered.unsqueeze(0).permute(0, 3, 1, 2)
+        gt_bchw = gt_image.unsqueeze(0).permute(0, 3, 1, 2)
+        ssim_val = self._compute_ssim(rendered_bchw, gt_bchw)
+        photo_error = (
+            (1.0 - self.vcp_lambda) * l1_loss
+            + self.vcp_lambda * (1.0 - ssim_val)
+        )
+
+        if visible.any() and counts is not None:
+            vcp_scores[visible] += counts * photo_error
+
+        return importance_scores, vcp_scores
 
     @torch.no_grad()
     def _prune_post_refine(
