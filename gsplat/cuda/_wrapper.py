@@ -399,6 +399,7 @@ def fully_fused_projection(
     assert (
         camera_model != "ftheta"
     ), "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+    assert compact_box_beta > 0.0, f"compact_box_beta must be positive, got {compact_box_beta}"
 
     viewmats = viewmats.contiguous()
     Ks = Ks.contiguous()
