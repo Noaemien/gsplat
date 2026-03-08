@@ -303,6 +303,7 @@ def fully_fused_projection(
     calc_compensations: bool = False,
     camera_model: Literal["pinhole", "ortho", "fisheye", "ftheta"] = "pinhole",
     opacities: Optional[Tensor] = None,  # [..., N] or None
+    compact_box_beta: float = 1.0,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Projects Gaussians to 2D.
 
@@ -419,6 +420,7 @@ def fully_fused_projection(
             calc_compensations,
             camera_model,
             opacities,
+            compact_box_beta,
         )
     else:
         return _FullyFusedProjection.apply(
@@ -437,6 +439,7 @@ def fully_fused_projection(
             calc_compensations,
             camera_model,
             opacities,
+            compact_box_beta,
         )
 
 
@@ -1049,6 +1052,7 @@ class _FullyFusedProjection(torch.autograd.Function):
         calc_compensations: bool,
         camera_model: Literal["pinhole", "ortho", "fisheye", "ftheta"] = "pinhole",
         opacities: Optional[Tensor] = None,  # [..., N] or None
+        compact_box_beta: float = 1.0,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         assert (
             camera_model != "ftheta"
@@ -1075,6 +1079,7 @@ class _FullyFusedProjection(torch.autograd.Function):
             near_plane,
             far_plane,
             radius_clip,
+            compact_box_beta,
             calc_compensations,
             camera_model_type,
         )
@@ -1147,6 +1152,7 @@ class _FullyFusedProjection(torch.autograd.Function):
             v_quats,
             v_scales,
             v_viewmats,
+            None,
             None,
             None,
             None,
@@ -1599,6 +1605,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
         calc_compensations: bool,
         camera_model: Literal["pinhole", "ortho", "fisheye", "ftheta"] = "pinhole",
         opacities: Optional[Tensor] = None,  # [..., N] or None
+        compact_box_beta: float = 1.0,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
         assert (
             camera_model != "ftheta"
@@ -1632,6 +1639,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
             near_plane,
             far_plane,
             radius_clip,
+            compact_box_beta,
             calc_compensations,
             camera_model_type,
         )
@@ -1785,6 +1793,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
             v_quats,
             v_scales,
             v_viewmats,
+            None,
             None,
             None,
             None,

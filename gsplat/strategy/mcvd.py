@@ -65,6 +65,7 @@ class MCVDStrategy(Strategy):
     absgrad: bool = True
     verbose: bool = False
     key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
+    compact_box_beta: float = 0.8
 
     def check_sanity(
         self,
@@ -280,6 +281,7 @@ class MCVDStrategy(Strategy):
                 sh_degree=sh_degree,
                 absgrad=False,
                 packed=False,
+                compact_box_beta=self.compact_box_beta,
             )
             # renders: [K, H, W, 3], render_info keys: [K, N, ...]
             all_means2d = render_info[self.key_for_gradient]  # [K, N, 2]
@@ -316,6 +318,7 @@ class MCVDStrategy(Strategy):
                     sh_degree=sh_degree,
                     absgrad=False,
                     packed=False,
+                    compact_box_beta=self.compact_box_beta,
                 )
                 rendered = renders[0]
 

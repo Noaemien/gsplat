@@ -30,6 +30,7 @@ __global__ void projection_ewa_3dgs_fused_fwd_kernel(
     const float near_plane,
     const float far_plane,
     const float radius_clip,
+    const float compact_box_beta,
     const CameraModelType camera_model,
     // outputs
     int32_t *__restrict__ radii,         // [B, C, N, 2]
@@ -177,6 +178,8 @@ __global__ void projection_ewa_3dgs_fused_fwd_kernel(
         // https://arxiv.org/pdf/2402.00525 Section B.2
         extend = min(extend, sqrt(2.0f * __logf(opacity / ALPHA_THRESHOLD)));
     }
+    // Apply compact bounding box scaling (FastGS, Ren et al. 2025)
+    extend *= compact_box_beta;
 
     // compute tight rectangular bounding box (non differentiable)
     // https://arxiv.org/pdf/2402.00525
@@ -226,6 +229,7 @@ void launch_projection_ewa_3dgs_fused_fwd_kernel(
     const float near_plane,
     const float far_plane,
     const float radius_clip,
+    const float compact_box_beta,
     const CameraModelType camera_model,
     // outputs
     at::Tensor radii,                      // [..., C, N, 2]
@@ -277,6 +281,7 @@ void launch_projection_ewa_3dgs_fused_fwd_kernel(
                     near_plane,
                     far_plane,
                     radius_clip,
+                    compact_box_beta,
                     camera_model,
                     radii.data_ptr<int32_t>(),
                     means2d.data_ptr<scalar_t>(),

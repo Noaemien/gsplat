@@ -126,6 +126,8 @@ class Config:
     visible_adam: bool = False
     # Anti-aliasing in rasterization. Might slightly hurt quantitative metrics.
     antialiased: bool = False
+    # Compact bounding box beta (FastGS). 1.0 = standard, 0.8 = tighter boxes.
+    compact_box_beta: float = 1.0
 
     # Use random background for training to discourage transparency
     random_bkgd: bool = False
@@ -621,6 +623,7 @@ class Runner:
             camera_model=self.cfg.camera_model,
             with_ut=self.cfg.with_ut,
             with_eval3d=self.cfg.with_eval3d,
+            compact_box_beta=self.cfg.compact_box_beta,
             **kwargs,
         )
         if masks is not None:
