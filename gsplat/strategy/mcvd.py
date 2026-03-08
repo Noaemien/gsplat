@@ -257,6 +257,7 @@ class MCVDStrategy(Strategy):
                 height=H,
                 sh_degree=runner.cfg.sh_degree if hasattr(runner.cfg, "sh_degree") else None,
                 absgrad=self.absgrad,
+                packed=False,
             )
             rendered = renders[0]  # [H, W, 3]
 
@@ -286,6 +287,7 @@ class MCVDStrategy(Strategy):
             mask = (loss_map > self.tau_binarize).float()  # [H, W]
 
             # Per-Gaussian: use means2d + radii to get AABB overlap with mask
+            # packed=False guarantees [C, N, ...] shape
             means2d = render_info[self.key_for_gradient][0]  # [N, 2]
             radii = render_info["radii"][0]  # [N, 2] or [N]
             if radii.dim() == 2:
