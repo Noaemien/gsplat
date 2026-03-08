@@ -255,7 +255,7 @@ class MCVDStrategy(Strategy):
                 width=W,
                 height=H,
                 sh_degree=runner.cfg.sh_degree if hasattr(runner.cfg, "sh_degree") else None,
-                absgrad=self.absgrad,
+                absgrad=False,
                 packed=False,
             )
             rendered = renders[0]  # [H, W, 3]
@@ -490,22 +490,33 @@ class MCVDStrategy(Strategy):
 
         return n_dupli, n_split
 
-    @staticmethod
+    _ssim_window_cache: Dict[Tuple[int, int, torch.device], Tensor] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def _get_ssim_window(
+        self, channel: int, window_size: int, device: torch.device
+    ) -> Tensor:
+        key = (channel, window_size, device)
+        if key not in self._ssim_window_cache:
+            sigma = 1.5
+            coords = torch.arange(window_size, dtype=torch.float32, device=device) - window_size // 2
+            g = torch.exp(-(coords ** 2) / (2 * sigma ** 2))
+            g = g / g.sum()
+            window = g.unsqueeze(1) * g.unsqueeze(0)
+            self._ssim_window_cache[key] = (
+                window.unsqueeze(0).unsqueeze(0).expand(channel, 1, -1, -1).contiguous()
+            )
+        return self._ssim_window_cache[key]
+
     def _compute_ssim(
-        img1: Tensor, img2: Tensor, window_size: int = 11
+        self, img1: Tensor, img2: Tensor, window_size: int = 11
     ) -> Tensor:
         """Simple SSIM between two [B, C, H, W] tensors."""
         C1 = 0.01 ** 2
         C2 = 0.03 ** 2
         channel = img1.shape[1]
-
-        # Gaussian window
-        sigma = 1.5
-        coords = torch.arange(window_size, dtype=torch.float32, device=img1.device) - window_size // 2
-        g = torch.exp(-(coords ** 2) / (2 * sigma ** 2))
-        g = g / g.sum()
-        window = g.unsqueeze(1) * g.unsqueeze(0)
-        window = window.unsqueeze(0).unsqueeze(0).expand(channel, 1, -1, -1)
+        window = self._get_ssim_window(channel, window_size, img1.device)
 
         pad = window_size // 2
 
