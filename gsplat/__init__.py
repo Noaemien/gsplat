@@ -29,7 +29,7 @@ from .rendering import (
     rasterization_2dgs_inria_wrapper,
     rasterization_inria_wrapper,
 )
-from .strategy import DefaultStrategy, MCMCStrategy, Strategy
+from .strategy import DefaultStrategy, MCMCStrategy, MCVDStrategy, Strategy
 from .version import __version__
 
 all = [
@@ -38,6 +38,7 @@ all = [
     "PngCompression",
     "DefaultStrategy",
     "MCMCStrategy",
+    "MCVDStrategy",
     "Strategy",
     "rasterization",
     "rasterization_2dgs",

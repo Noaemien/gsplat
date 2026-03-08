@@ -1,0 +1,516 @@
+"""Multi-View Consistent Densification (MCVD) strategy.
+
+Implements VCD (multi-view consistent densification) and VCP (multi-view
+consistent pruning) from:
+
+    Ren et al., "FastGS: Fast Gaussian Splatting with Multi-View Consistency
+    Densification and Pruning", arXiv:2511.04283, 2025.
+
+All code is original, written against gsplat's Strategy API and the published
+paper. No code from the FastGS repository was referenced or copied.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+from typing_extensions import Literal
+
+from .base import Strategy
+from .ops import duplicate, remove, split
+
+
+@dataclass
+class MCVDStrategy(Strategy):
+    """Multi-view consistent densification and pruning strategy.
+
+    Instead of the standard per-pixel gradient heuristic from 3DGS, this
+    strategy renders K random training views and computes per-Gaussian
+    importance scores based on loss-map overlap. Densification targets
+    Gaussians that consistently cover high-error regions across views,
+    while pruning removes those that contribute to photometric error.
+
+    Args:
+        num_views_vcd: Number of cameras sampled per VCD/VCP step.
+        tau_binarize: Loss map binarization threshold.
+        tau_densify: Minimum importance score to trigger densification.
+        tau_prune: Pruning score threshold (normalized to [0, 1]).
+        refine_every: Iterations between VCD/VCP evaluations.
+        refine_start_iter: First iteration for VCD/VCP.
+        refine_stop_iter: Last iteration for densification.
+        grow_grad2d: Gradient threshold to gate densification.
+        grow_scale3d: Scale boundary for split vs clone decision.
+        prune_opacity: Opacity floor for post-refine pruning.
+        vcp_lambda: SSIM weight in VCP photometric loss.
+        cap_max: Maximum Gaussian count.
+        absgrad: Use absolute gradients.
+        verbose: Enable logging.
+        key_for_gradient: Which variable to use for densification gradient.
+    """
+
+    num_views_vcd: int = 4
+    tau_binarize: float = 0.5
+    tau_densify: float = 5.0
+    tau_prune: float = 0.9
+    refine_every: int = 100
+    refine_start_iter: int = 500
+    refine_stop_iter: int = 15_000
+    grow_grad2d: float = 0.0002
+    grow_scale3d: float = 0.01
+    prune_opacity: float = 0.1
+    vcp_lambda: float = 0.2
+    cap_max: int = 1_000_000
+    absgrad: bool = True
+    verbose: bool = False
+    key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
+
+    def check_sanity(
+        self,
+        params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+        optimizers: Dict[str, torch.optim.Optimizer],
+    ):
+        super().check_sanity(params, optimizers)
+        for key in ["means", "scales", "quats", "opacities"]:
+            assert key in params, f"{key} is required in params but missing."
+
+    def initialize_state(
+        self, scene_scale: float = 1.0, **kwargs
+    ) -> Dict[str, Any]:
+        """Initialize running state.
+
+        Args:
+            scene_scale: Scale of the scene (used for split/clone boundary).
+            **kwargs: Additional state entries. Pass ``runner=<Runner>`` to
+                give VCD access to the training dataset and rasterization
+                function at refine time.
+
+        Returns:
+            State dict with ``grad2d``, ``count``, ``scene_scale``, and any
+            extra entries from *kwargs*.
+        """
+        state: Dict[str, Any] = {
+            "grad2d": None,
+            "count": None,
+            "scene_scale": scene_scale,
+        }
+        state.update(kwargs)
+        return state
+
+    def step_pre_backward(
+        self,
+        params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+        optimizers: Dict[str, torch.optim.Optimizer],
+        state: Dict[str, Any],
+        step: int,
+        info: Dict[str, Any],
+    ):
+        assert (
+            self.key_for_gradient in info
+        ), "The 2D means of the Gaussians is required but missing."
+        info[self.key_for_gradient].retain_grad()
+
+    def step_post_backward(
+        self,
+        params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+        optimizers: Dict[str, torch.optim.Optimizer],
+        state: Dict[str, Any],
+        step: int,
+        info: Dict[str, Any],
+        packed: bool = False,
+    ):
+        if step >= self.refine_stop_iter:
+            # Post-refine: only prune low-opacity on schedule
+            if step % self.refine_every == 0:
+                self._prune_post_refine(params, optimizers, state, step)
+            return
+
+        self._update_state(params, state, info, packed=packed)
+
+        if (
+            step > self.refine_start_iter
+            and step % self.refine_every == 0
+        ):
+            runner = state.get("runner")
+            if runner is None:
+                # Fall back to gradient-only densification if no runner
+                n_dupli, n_split = self._grow_gs_gradient_only(
+                    params, optimizers, state, step
+                )
+                if self.verbose:
+                    print(
+                        f"Step {step}: {n_dupli} duplicated, {n_split} split "
+                        f"(gradient-only, no runner). "
+                        f"Now {len(params['means'])} GSs."
+                    )
+            else:
+                self._vcd_vcp_step(params, optimizers, state, step, runner)
+
+            # Cap max Gaussians
+            n_gs = len(params["means"])
+            if n_gs > self.cap_max:
+                n_excess = n_gs - self.cap_max
+                self._prune_lowest_opacity(
+                    params, optimizers, state, n_excess
+                )
+                if self.verbose:
+                    print(
+                        f"Step {step}: capped from {n_gs} to "
+                        f"{len(params['means'])} GSs."
+                    )
+
+            # Reset running stats
+            state["grad2d"].zero_()
+            state["count"].zero_()
+            torch.cuda.empty_cache()
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _update_state(
+        self,
+        params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+        state: Dict[str, Any],
+        info: Dict[str, Any],
+        packed: bool = False,
+    ):
+        for key in [
+            "width",
+            "height",
+            "n_cameras",
+            "radii",
+            "gaussian_ids",
+            self.key_for_gradient,
+        ]:
+            assert key in info, f"{key} is required but missing."
+
+        if self.absgrad:
+            grads = info[self.key_for_gradient].absgrad.clone()
+        else:
+            grads = info[self.key_for_gradient].grad.clone()
+        grads[..., 0] *= info["width"] / 2.0 * info["n_cameras"]
+        grads[..., 1] *= info["height"] / 2.0 * info["n_cameras"]
+
+        n_gaussian = len(list(params.values())[0])
+
+        if state["grad2d"] is None:
+            state["grad2d"] = torch.zeros(n_gaussian, device=grads.device)
+        if state["count"] is None:
+            state["count"] = torch.zeros(n_gaussian, device=grads.device)
+
+        if packed:
+            gs_ids = info["gaussian_ids"]
+        else:
+            sel = (info["radii"] > 0.0).all(dim=-1)
+            gs_ids = torch.where(sel)[1]
+            grads = grads[sel]
+
+        state["grad2d"].index_add_(0, gs_ids, grads.norm(dim=-1))
+        state["count"].index_add_(
+            0, gs_ids, torch.ones_like(gs_ids, dtype=torch.float32)
+        )
+
+    @torch.no_grad()
+    def _vcd_vcp_step(
+        self,
+        params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+        optimizers: Dict[str, torch.optim.Optimizer],
+        state: Dict[str, Any],
+        step: int,
+        runner,
+    ):
+        """Run one round of VCD (densify) + VCP (prune)."""
+        from gsplat.rendering import rasterization
+
+        device = params["means"].device
+        N = len(params["means"])
+        K = min(self.num_views_vcd, len(runner.trainset))
+
+        # Sample K random training views
+        indices = torch.randperm(len(runner.trainset))[:K].tolist()
+
+        importance_scores = torch.zeros(N, device=device)
+        vcp_scores = torch.zeros(N, device=device)
+
+        for idx in indices:
+            data = runner.trainset[idx]
+            gt_image = data["image"].to(device).float()  # [H, W, 3]
+            camtoworlds = data["camtoworld"].to(device).unsqueeze(0)  # [1, 4, 4]
+            Ks_cam = data["K"].to(device).unsqueeze(0)  # [1, 3, 3]
+            H, W = gt_image.shape[:2]
+
+            # Render with current Gaussians
+            renders, _, render_info = rasterization(
+                means=params["means"],
+                quats=F.normalize(params["quats"], dim=-1),
+                scales=torch.exp(params["scales"]),
+                opacities=torch.sigmoid(params["opacities"].flatten()),
+                colors=torch.cat(
+                    [params["sh0"], params.get("shN", params.get("colors", torch.zeros(N, 0, 3, device=device)))],
+                    dim=1,
+                ) if "sh0" in params else params["colors"],
+                viewmats=torch.linalg.inv(camtoworlds),
+                Ks=Ks_cam,
+                width=W,
+                height=H,
+                sh_degree=runner.cfg.sh_degree if hasattr(runner.cfg, "sh_degree") else None,
+                absgrad=self.absgrad,
+            )
+            rendered = renders[0]  # [H, W, 3]
+
+            # Apply bilateral grid correction if available
+            if hasattr(runner, "app_module") and runner.app_module is not None:
+                try:
+                    rendered = runner.app_module(
+                        rendered.unsqueeze(0).permute(0, 3, 1, 2),
+                        torch.tensor([idx], device=device),
+                    ).permute(0, 2, 3, 1).squeeze(0)
+                except Exception:
+                    pass
+
+            # --- VCD: compute importance score ---
+            # L1 residual per pixel, averaged across channels
+            residual = (rendered - gt_image).abs().mean(dim=-1)  # [H, W]
+
+            # Min-max normalize to [0, 1]
+            r_min, r_max = residual.min(), residual.max()
+            if r_max - r_min > 1e-8:
+                loss_map = (residual - r_min) / (r_max - r_min)
+            else:
+                loss_map = torch.zeros_like(residual)
+
+            # Binarize
+            mask = (loss_map > self.tau_binarize).float()  # [H, W]
+
+            # Per-Gaussian: use means2d + radii to get AABB overlap with mask
+            means2d = render_info[self.key_for_gradient][0]  # [N, 2]
+            radii = render_info["radii"][0]  # [N, 2] or [N]
+            if radii.dim() == 2:
+                radii_max = radii.max(dim=-1).values  # [N]
+            else:
+                radii_max = radii
+
+            visible = radii_max > 0
+            if visible.any():
+                vis_means = means2d[visible]  # [V, 2]
+                vis_radii = radii_max[visible]  # [V]
+
+                # AABB crop for each visible Gaussian
+                x_min = (vis_means[:, 0] - vis_radii).clamp(min=0).long()
+                x_max = (vis_means[:, 0] + vis_radii).clamp(max=W - 1).long()
+                y_min = (vis_means[:, 1] - vis_radii).clamp(min=0).long()
+                y_max = (vis_means[:, 1] + vis_radii).clamp(max=H - 1).long()
+
+                # Sum mask pixels in each Gaussian's AABB
+                counts = torch.zeros(visible.sum(), device=device)
+                for g in range(len(vis_means)):
+                    patch = mask[y_min[g] : y_max[g] + 1, x_min[g] : x_max[g] + 1]
+                    counts[g] = patch.sum()
+
+                importance_scores[visible] += counts
+
+            # --- VCP: compute photometric error score ---
+            l1_loss = (rendered - gt_image).abs().mean()
+            # Compute SSIM (requires [B, C, H, W] format)
+            rendered_bchw = rendered.unsqueeze(0).permute(0, 3, 1, 2)
+            gt_bchw = gt_image.unsqueeze(0).permute(0, 3, 1, 2)
+            ssim_val = self._compute_ssim(rendered_bchw, gt_bchw)
+            photo_error = (
+                (1.0 - self.vcp_lambda) * l1_loss
+                + self.vcp_lambda * (1.0 - ssim_val)
+            )
+
+            if visible.any():
+                vcp_scores[visible] += counts * photo_error
+
+        # Average importance across views
+        importance_scores /= K
+
+        # --- VCD: densify ---
+        count = state["count"]
+        grads = state["grad2d"] / count.clamp_min(1)
+
+        is_important = importance_scores > self.tau_densify
+        is_grad_high = grads > self.grow_grad2d
+        densify_mask = is_important & is_grad_high
+
+        is_small = (
+            torch.exp(params["scales"]).max(dim=-1).values
+            <= self.grow_scale3d * state["scene_scale"]
+        )
+
+        is_dupli = densify_mask & is_small
+        is_split = densify_mask & ~is_small
+
+        n_dupli = is_dupli.sum().item()
+        n_split = is_split.sum().item()
+
+        if n_dupli > 0:
+            duplicate(
+                params=params, optimizers=optimizers,
+                state=state, mask=is_dupli,
+            )
+
+        is_split = torch.cat([
+            is_split,
+            torch.zeros(n_dupli, dtype=torch.bool, device=device),
+        ])
+
+        if n_split > 0:
+            split(
+                params=params, optimizers=optimizers,
+                state=state, mask=is_split,
+            )
+
+        if self.verbose:
+            print(
+                f"Step {step}: VCD — {n_dupli} duplicated, {n_split} split. "
+                f"Now {len(params['means'])} GSs."
+            )
+
+        # --- VCP: prune ---
+        # Extend VCP scores for newly added Gaussians
+        n_new = len(params["means"]) - len(vcp_scores)
+        if n_new > 0:
+            vcp_scores = torch.cat([
+                vcp_scores,
+                torch.zeros(n_new, device=device),
+            ])
+
+        # Min-max normalize VCP scores
+        s_min, s_max = vcp_scores.min(), vcp_scores.max()
+        if s_max - s_min > 1e-8:
+            norm_scores = (vcp_scores - s_min) / (s_max - s_min)
+        else:
+            norm_scores = torch.zeros_like(vcp_scores)
+
+        # Before refine_stop_iter: randomly prune 50% of high-score Gaussians
+        high_score = norm_scores > self.tau_prune
+        if high_score.any():
+            random_mask = torch.rand(high_score.sum(), device=device) < 0.5
+            prune_mask = torch.zeros(len(params["means"]), dtype=torch.bool, device=device)
+            prune_mask[high_score] = random_mask
+            n_prune = prune_mask.sum().item()
+            if n_prune > 0:
+                remove(
+                    params=params, optimizers=optimizers,
+                    state=state, mask=prune_mask,
+                )
+                if self.verbose:
+                    print(
+                        f"Step {step}: VCP — {n_prune} pruned. "
+                        f"Now {len(params['means'])} GSs."
+                    )
+
+    @torch.no_grad()
+    def _prune_post_refine(
+        self,
+        params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+        optimizers: Dict[str, torch.optim.Optimizer],
+        state: Dict[str, Any],
+        step: int,
+    ):
+        """Post-refine pruning: remove low-opacity Gaussians."""
+        is_prune = torch.sigmoid(params["opacities"].flatten()) < self.prune_opacity
+        n_prune = is_prune.sum().item()
+        if n_prune > 0:
+            remove(params=params, optimizers=optimizers, state=state, mask=is_prune)
+            if self.verbose:
+                print(
+                    f"Step {step}: post-refine prune — {n_prune} removed. "
+                    f"Now {len(params['means'])} GSs."
+                )
+
+    @torch.no_grad()
+    def _prune_lowest_opacity(
+        self,
+        params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+        optimizers: Dict[str, torch.optim.Optimizer],
+        state: Dict[str, Any],
+        n_excess: int,
+    ):
+        """Remove the n_excess lowest-opacity Gaussians."""
+        opacities = torch.sigmoid(params["opacities"].flatten())
+        _, indices = opacities.sort()
+        mask = torch.zeros(len(opacities), dtype=torch.bool, device=opacities.device)
+        mask[indices[:n_excess]] = True
+        remove(params=params, optimizers=optimizers, state=state, mask=mask)
+
+    @torch.no_grad()
+    def _grow_gs_gradient_only(
+        self,
+        params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+        optimizers: Dict[str, torch.optim.Optimizer],
+        state: Dict[str, Any],
+        step: int,
+    ) -> Tuple[int, int]:
+        """Fallback: gradient-only densification (same as DefaultStrategy)."""
+        count = state["count"]
+        grads = state["grad2d"] / count.clamp_min(1)
+        device = grads.device
+
+        is_grad_high = grads > self.grow_grad2d
+        is_small = (
+            torch.exp(params["scales"]).max(dim=-1).values
+            <= self.grow_scale3d * state["scene_scale"]
+        )
+        is_dupli = is_grad_high & is_small
+        n_dupli = is_dupli.sum().item()
+
+        is_split = is_grad_high & ~is_small
+        n_split = is_split.sum().item()
+
+        if n_dupli > 0:
+            duplicate(
+                params=params, optimizers=optimizers,
+                state=state, mask=is_dupli,
+            )
+
+        is_split = torch.cat([
+            is_split,
+            torch.zeros(n_dupli, dtype=torch.bool, device=device),
+        ])
+
+        if n_split > 0:
+            split(
+                params=params, optimizers=optimizers,
+                state=state, mask=is_split,
+            )
+
+        return n_dupli, n_split
+
+    @staticmethod
+    def _compute_ssim(
+        img1: Tensor, img2: Tensor, window_size: int = 11
+    ) -> Tensor:
+        """Simple SSIM between two [B, C, H, W] tensors."""
+        C1 = 0.01 ** 2
+        C2 = 0.03 ** 2
+        channel = img1.shape[1]
+
+        # Gaussian window
+        sigma = 1.5
+        coords = torch.arange(window_size, dtype=torch.float32, device=img1.device) - window_size // 2
+        g = torch.exp(-(coords ** 2) / (2 * sigma ** 2))
+        g = g / g.sum()
+        window = g.unsqueeze(1) * g.unsqueeze(0)
+        window = window.unsqueeze(0).unsqueeze(0).expand(channel, 1, -1, -1)
+
+        pad = window_size // 2
+
+        mu1 = F.conv2d(img1, window, padding=pad, groups=channel)
+        mu2 = F.conv2d(img2, window, padding=pad, groups=channel)
+        mu1_sq = mu1 ** 2
+        mu2_sq = mu2 ** 2
+        mu1_mu2 = mu1 * mu2
+
+        sigma1_sq = F.conv2d(img1 * img1, window, padding=pad, groups=channel) - mu1_sq
+        sigma2_sq = F.conv2d(img2 * img2, window, padding=pad, groups=channel) - mu2_sq
+        sigma12 = F.conv2d(img1 * img2, window, padding=pad, groups=channel) - mu1_mu2
+
+        ssim_map = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / (
+            (mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2)
+        )
+        return ssim_map.mean()

@@ -36,7 +36,7 @@ from gsplat.compression import PngCompression
 from gsplat.distributed import cli
 from gsplat.optimizers import SelectiveAdam
 from gsplat.rendering import rasterization
-from gsplat.strategy import DefaultStrategy, MCMCStrategy
+from gsplat.strategy import DefaultStrategy, MCMCStrategy, MCVDStrategy
 from gsplat_viewer import GsplatViewer, GsplatRenderTabState
 from nerfview import CameraState, RenderTabState, apply_float_colormap
 
@@ -420,6 +420,10 @@ class Runner:
             )
         elif isinstance(self.cfg.strategy, MCMCStrategy):
             self.strategy_state = self.cfg.strategy.initialize_state()
+        elif isinstance(self.cfg.strategy, MCVDStrategy):
+            self.strategy_state = self.cfg.strategy.initialize_state(
+                scene_scale=self.scene_scale, runner=self
+            )
         else:
             assert_never(self.cfg.strategy)
 
@@ -1017,6 +1021,15 @@ class Runner:
                     info=info,
                     lr=schedulers[0].get_last_lr()[0],
                 )
+            elif isinstance(self.cfg.strategy, MCVDStrategy):
+                self.cfg.strategy.step_post_backward(
+                    params=self.splats,
+                    optimizers=self.optimizers,
+                    state=self.strategy_state,
+                    step=step,
+                    info=info,
+                    packed=cfg.packed,
+                )
             else:
                 assert_never(self.cfg.strategy)
 
@@ -1425,6 +1438,12 @@ if __name__ == "__main__":
                 opacity_reg=0.01,
                 scale_reg=0.01,
                 strategy=MCMCStrategy(verbose=True),
+            ),
+        ),
+        "mcvd": (
+            "Gaussian splatting training using multi-view consistent densification and pruning (VCD+VCP).",
+            Config(
+                strategy=MCVDStrategy(verbose=True),
             ),
         ),
     }
