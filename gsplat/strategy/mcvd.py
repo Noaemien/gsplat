@@ -163,7 +163,6 @@ class MCVDStrategy(Strategy):
             # Reset running stats
             state["grad2d"].zero_()
             state["count"].zero_()
-            torch.cuda.empty_cache()
 
     # ------------------------------------------------------------------
     # Internal helpers
