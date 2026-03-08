@@ -612,7 +612,7 @@ class Runner:
             packed=self.cfg.packed,
             absgrad=(
                 self.cfg.strategy.absgrad
-                if isinstance(self.cfg.strategy, DefaultStrategy)
+                if isinstance(self.cfg.strategy, (DefaultStrategy, MCVDStrategy))
                 else False
             ),
             sparse_grad=self.cfg.sparse_grad,
