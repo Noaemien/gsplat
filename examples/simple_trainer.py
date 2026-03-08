@@ -115,7 +115,7 @@ class Config:
     far_plane: float = 1e10
 
     # Strategy for GS densification
-    strategy: Union[DefaultStrategy, MCMCStrategy] = field(
+    strategy: Union[DefaultStrategy, MCMCStrategy, MCVDStrategy] = field(
         default_factory=DefaultStrategy
     )
     # Use packed mode for rasterization, this leads to less memory usage but slightly slower.
@@ -220,6 +220,10 @@ class Config:
                 strategy.noise_injection_stop_iter = int(
                     strategy.noise_injection_stop_iter * factor
                 )
+        elif isinstance(strategy, MCVDStrategy):
+            strategy.refine_start_iter = int(strategy.refine_start_iter * factor)
+            strategy.refine_stop_iter = int(strategy.refine_stop_iter * factor)
+            strategy.refine_every = int(strategy.refine_every * factor)
         else:
             assert_never(strategy)
 
