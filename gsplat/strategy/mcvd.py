@@ -267,8 +267,9 @@ class MCVDStrategy(Strategy):
                         rendered.unsqueeze(0).permute(0, 3, 1, 2),
                         torch.tensor([idx], device=device),
                     ).permute(0, 2, 3, 1).squeeze(0)
-                except Exception:
-                    pass
+                except (RuntimeError, ValueError) as exc:
+                    if self.verbose:
+                        print(f"Warning: bilateral grid correction failed, using raw render: {exc}")
 
             # --- VCD: compute importance score ---
             # L1 residual per pixel, averaged across channels
@@ -303,11 +304,18 @@ class MCVDStrategy(Strategy):
                 y_min = (vis_means[:, 1] - vis_radii).clamp(min=0).long()
                 y_max = (vis_means[:, 1] + vis_radii).clamp(max=H - 1).long()
 
-                # Sum mask pixels in each Gaussian's AABB
-                counts = torch.zeros(visible.sum(), device=device)
-                for g in range(len(vis_means)):
-                    patch = mask[y_min[g] : y_max[g] + 1, x_min[g] : x_max[g] + 1]
-                    counts[g] = patch.sum()
+                # Sum mask pixels in each Gaussian's AABB using integral image
+                integral = mask.cumsum(dim=0).cumsum(dim=1)
+                integral = F.pad(integral, (1, 0, 1, 0))  # [H+1, W+1]
+                # SAT lookup: sum(rect) = I[y1,x1] - I[y0,x1] - I[y1,x0] + I[y0,x0]
+                x1 = (x_max + 1).clamp(max=W)
+                y1 = (y_max + 1).clamp(max=H)
+                counts = (
+                    integral[y1, x1]
+                    - integral[y_min, x1]
+                    - integral[y1, x_min]
+                    + integral[y_min, x_min]
+                )
 
                 importance_scores[visible] += counts
 
