@@ -42,30 +42,34 @@ class MCVDStrategy(Strategy):
         refine_stop_iter: Last iteration for densification.
         grow_grad2d: Gradient threshold to gate densification.
         grow_scale3d: Scale boundary for split vs clone decision.
-        prune_opacity: Opacity floor for post-refine pruning.
+        prune_opacity_densify: Opacity floor during densification (Phase 1).
+        prune_opacity_final: Opacity floor for post-refine and final VCP (Phase 2).
         vcp_lambda: SSIM weight in VCP photometric loss.
+        reset_every: Periodic opacity reset interval during densification.
         cap_max: Maximum Gaussian count.
         absgrad: Use absolute gradients.
         verbose: Enable logging.
         key_for_gradient: Which variable to use for densification gradient.
     """
 
-    num_views_vcd: int = 4
-    tau_binarize: float = 0.5
+    num_views_vcd: int = 10
+    tau_binarize: float = 0.1
     tau_densify: float = 5.0
     tau_prune: float = 0.9
     refine_every: int = 100
     refine_start_iter: int = 500
     refine_stop_iter: int = 15_000
     grow_grad2d: float = 0.0002
-    grow_scale3d: float = 0.01
-    prune_opacity: float = 0.1
+    grow_scale3d: float = 0.001
+    prune_opacity_densify: float = 0.005
+    prune_opacity_final: float = 0.1
     vcp_lambda: float = 0.2
     cap_max: int = 1_000_000
+    reset_every: int = 3000
     absgrad: bool = True
     verbose: bool = False
     key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
-    compact_box_beta: float = 0.8
+    compact_box_beta: float = 0.5
 
     def check_sanity(
         self,
@@ -165,6 +169,12 @@ class MCVDStrategy(Strategy):
                         f"Step {step}: capped from {n_gs} to "
                         f"{len(params['means'])} GSs."
                     )
+
+            # Periodic opacity reset (matching FastGS)
+            if self.reset_every > 0 and step % self.reset_every == 0 and step > 0:
+                reset_opa(params=params, optimizers=optimizers, state=state, value=0.01)
+                if self.verbose:
+                    print(f"Step {step}: opacity reset to 0.01")
 
             # Reset running stats
             state["grad2d"].zero_()
@@ -409,7 +419,7 @@ class MCVDStrategy(Strategy):
 
         # Identify standard prune candidates (low opacity, oversized)
         opacities_sig_cur = torch.sigmoid(params["opacities"].flatten())
-        prune_candidates = opacities_sig_cur < self.prune_opacity
+        prune_candidates = opacities_sig_cur < self.prune_opacity_densify
         big_scale = (
             torch.exp(params["scales"]).max(dim=-1).values
             > 0.1 * state["scene_scale"]
@@ -518,7 +528,7 @@ class MCVDStrategy(Strategy):
         step: int,
     ):
         """Post-refine pruning: remove low-opacity Gaussians."""
-        is_prune = torch.sigmoid(params["opacities"].flatten()) < self.prune_opacity
+        is_prune = torch.sigmoid(params["opacities"].flatten()) < self.prune_opacity_final
         n_prune = is_prune.sum().item()
         if n_prune > 0:
             remove(params=params, optimizers=optimizers, state=state, mask=is_prune)
@@ -614,7 +624,7 @@ class MCVDStrategy(Strategy):
 
         # Prune: high VCP score OR low opacity
         opacities_cur = torch.sigmoid(params["opacities"].flatten())
-        prune_mask = (opacities_cur < self.prune_opacity) | (pruning_score > self.tau_prune)
+        prune_mask = (opacities_cur < self.prune_opacity_final) | (pruning_score > self.tau_prune)
 
         n_prune = prune_mask.sum().item()
         if n_prune > 0:
