@@ -10,7 +10,7 @@ All code is original, written against gsplat's Strategy API and the published
 paper. No code from the FastGS repository was referenced or copied.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -505,10 +505,12 @@ class MCVDStrategy(Strategy):
             importance_scores[visible] += counts
 
         # --- VCP: compute photometric error score ---
+        from fused_ssim import fused_ssim
+
         l1_loss = (rendered - gt_image).abs().mean()
         rendered_bchw = rendered.unsqueeze(0).permute(0, 3, 1, 2)
         gt_bchw = gt_image.unsqueeze(0).permute(0, 3, 1, 2)
-        ssim_val = self._compute_ssim(rendered_bchw, gt_bchw)
+        ssim_val = fused_ssim(rendered_bchw, gt_bchw, padding="valid")
         photo_error = (
             (1.0 - self.vcp_lambda) * l1_loss
             + self.vcp_lambda * (1.0 - ssim_val)
@@ -692,48 +694,3 @@ class MCVDStrategy(Strategy):
             )
 
         return n_dupli, n_split
-
-    _ssim_window_cache: Dict[Tuple[int, int, torch.device], Tensor] = field(
-        default_factory=dict, init=False, repr=False
-    )
-
-    def _get_ssim_window(
-        self, channel: int, window_size: int, device: torch.device
-    ) -> Tensor:
-        key = (channel, window_size, device)
-        if key not in self._ssim_window_cache:
-            sigma = 1.5
-            coords = torch.arange(window_size, dtype=torch.float32, device=device) - window_size // 2
-            g = torch.exp(-(coords ** 2) / (2 * sigma ** 2))
-            g = g / g.sum()
-            window = g.unsqueeze(1) * g.unsqueeze(0)
-            self._ssim_window_cache[key] = (
-                window.unsqueeze(0).unsqueeze(0).expand(channel, 1, -1, -1).contiguous()
-            )
-        return self._ssim_window_cache[key]
-
-    def _compute_ssim(
-        self, img1: Tensor, img2: Tensor, window_size: int = 11
-    ) -> Tensor:
-        """Simple SSIM between two [B, C, H, W] tensors."""
-        C1 = 0.01 ** 2
-        C2 = 0.03 ** 2
-        channel = img1.shape[1]
-        window = self._get_ssim_window(channel, window_size, img1.device)
-
-        pad = window_size // 2
-
-        mu1 = F.conv2d(img1, window, padding=pad, groups=channel)
-        mu2 = F.conv2d(img2, window, padding=pad, groups=channel)
-        mu1_sq = mu1 ** 2
-        mu2_sq = mu2 ** 2
-        mu1_mu2 = mu1 * mu2
-
-        sigma1_sq = F.conv2d(img1 * img1, window, padding=pad, groups=channel) - mu1_sq
-        sigma2_sq = F.conv2d(img2 * img2, window, padding=pad, groups=channel) - mu2_sq
-        sigma12 = F.conv2d(img1 * img2, window, padding=pad, groups=channel) - mu1_mu2
-
-        ssim_map = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / (
-            (mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2)
-        )
-        return ssim_map.mean()
