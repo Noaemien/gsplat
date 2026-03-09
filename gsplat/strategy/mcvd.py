@@ -11,12 +11,14 @@ paper. No code from the FastGS repository was referenced or copied.
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Tuple, Union
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 from typing_extensions import Literal
+
+from fused_ssim import fused_ssim as _fused_ssim
 
 from .base import Strategy
 from .ops import _multinomial_sample, duplicate, remove, reset_opa, split
@@ -193,7 +195,9 @@ class MCVDStrategy(Strategy):
                         f"{len(params['means'])} GSs."
                     )
 
-            # Periodic opacity reset (matching FastGS)
+            # Periodic opacity reset (matching FastGS). This is intentionally more
+            # aggressive than the 0.8 cap in _vcd_vcp_step and overrides it when
+            # both fire on the same step, forcing Gaussians to re-prove their worth.
             if self.reset_every > 0 and step % self.reset_every == 0 and step > 0:
                 reset_opa(params=params, optimizers=optimizers, state=state, value=0.01)
                 if self.verbose:
@@ -528,12 +532,10 @@ class MCVDStrategy(Strategy):
             importance_scores[visible] += counts
 
         # --- VCP: compute photometric error score ---
-        from fused_ssim import fused_ssim
-
         l1_loss = (rendered - gt_image).abs().mean()
         rendered_bchw = rendered.unsqueeze(0).permute(0, 3, 1, 2)
         gt_bchw = gt_image.unsqueeze(0).permute(0, 3, 1, 2)
-        ssim_val = fused_ssim(rendered_bchw, gt_bchw, padding="valid")
+        ssim_val = _fused_ssim(rendered_bchw, gt_bchw, padding="valid")
         photo_error = (
             (1.0 - self.vcp_lambda) * l1_loss
             + self.vcp_lambda * (1.0 - ssim_val)
