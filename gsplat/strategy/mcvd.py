@@ -125,6 +125,11 @@ class MCVDStrategy(Strategy):
             # Post-refine: only prune low-opacity on schedule
             if step % self.refine_every == 0:
                 self._prune_post_refine(params, optimizers, state, step)
+            # Final VCP pass every 3000 steps if runner available (FastGS Phase 2)
+            if step % 3000 == 0 and state.get("runner") is not None:
+                self._final_vcp_prune(
+                    params, optimizers, state, step, state["runner"]
+                )
             return
 
         self._update_state(params, state, info, packed=packed)
@@ -386,39 +391,64 @@ class MCVDStrategy(Strategy):
                 f"Now {len(params['means'])} GSs."
             )
 
-        # --- VCP: prune ---
-        # Extend VCP scores for newly added Gaussians
-        n_new = len(params["means"]) - len(vcp_scores)
+        # --- VCP: weighted pruning among opacity/size candidates (FastGS Phase 1) ---
+        n_gs = len(params["means"])
+        n_new = n_gs - len(vcp_scores)
         if n_new > 0:
             vcp_scores = torch.cat([
                 vcp_scores,
                 torch.zeros(n_new, device=device),
             ])
 
-        # Min-max normalize VCP scores
+        # Min-max normalize VCP scores (global, matching FastGS)
         s_min, s_max = vcp_scores.min(), vcp_scores.max()
         if s_max - s_min > 1e-8:
-            norm_scores = (vcp_scores - s_min) / (s_max - s_min)
+            pruning_score = (vcp_scores - s_min) / (s_max - s_min)
         else:
-            norm_scores = torch.zeros_like(vcp_scores)
+            pruning_score = torch.zeros_like(vcp_scores)
 
-        # Before refine_stop_iter: randomly prune 50% of high-score Gaussians
-        high_score = norm_scores > self.tau_prune
-        if high_score.any():
-            random_mask = torch.rand(high_score.sum(), device=device) < 0.5
-            prune_mask = torch.zeros(len(params["means"]), dtype=torch.bool, device=device)
-            prune_mask[high_score] = random_mask
-            n_prune = prune_mask.sum().item()
-            if n_prune > 0:
-                remove(
-                    params=params, optimizers=optimizers,
-                    state=state, mask=prune_mask,
-                )
-                if self.verbose:
-                    print(
-                        f"Step {step}: VCP — {n_prune} pruned. "
-                        f"Now {len(params['means'])} GSs."
+        # Identify standard prune candidates (low opacity, oversized)
+        opacities_sig_cur = torch.sigmoid(params["opacities"].flatten())
+        prune_candidates = opacities_sig_cur < self.prune_opacity
+        big_scale = (
+            torch.exp(params["scales"]).max(dim=-1).values
+            > 0.1 * state["scene_scale"]
+        )
+        prune_candidates = prune_candidates | big_scale
+
+        to_remove = prune_candidates.sum().item()
+        remove_budget = int(0.5 * to_remove)
+
+        if remove_budget > 0:
+            # Weight by inverted VCP score: high VCP → more likely removed
+            scores = 1.0 - pruning_score
+            weights = 1.0 / (1e-6 + scores)
+            weights[~prune_candidates] = 0.0  # only sample from candidates
+
+            if weights.sum() > 0:
+                sampled = torch.multinomial(weights, remove_budget, replacement=False)
+                final_mask = torch.zeros(n_gs, dtype=torch.bool, device=device)
+                final_mask[sampled] = True
+
+                n_prune = final_mask.sum().item()
+                if n_prune > 0:
+                    remove(
+                        params=params, optimizers=optimizers,
+                        state=state, mask=final_mask,
                     )
+                    if self.verbose:
+                        print(
+                            f"Step {step}: VCP — {n_prune} pruned "
+                            f"(of {to_remove} candidates). "
+                            f"Now {len(params['means'])} GSs."
+                        )
+
+        # Reset opacities (matching FastGS: cap at 0.8 after densification)
+        new_opa = torch.min(
+            torch.sigmoid(params["opacities"]),
+            torch.ones_like(params["opacities"]) * 0.8,
+        )
+        params["opacities"].data = torch.logit(new_opa)
 
     def _score_view(
         self,
@@ -496,6 +526,103 @@ class MCVDStrategy(Strategy):
             if self.verbose:
                 print(
                     f"Step {step}: post-refine prune — {n_prune} removed. "
+                    f"Now {len(params['means'])} GSs."
+                )
+
+    @torch.no_grad()
+    def _final_vcp_prune(
+        self,
+        params: Union[Dict[str, torch.nn.Parameter], torch.nn.ParameterDict],
+        optimizers: Dict[str, torch.optim.Optimizer],
+        state: Dict[str, Any],
+        step: int,
+        runner,
+    ):
+        """Final VCP pruning (FastGS Phase 2): score K views and prune
+        Gaussians with pruning_score > 0.9 OR opacity < threshold."""
+        from gsplat.rendering import rasterization
+
+        device = params["means"].device
+        N = len(params["means"])
+        K = min(self.num_views_vcd, len(runner.trainset))
+
+        indices = torch.randperm(len(runner.trainset))[:K].tolist()
+        views = [runner.trainset[idx] for idx in indices]
+
+        quats_norm = F.normalize(params["quats"], dim=-1)
+        scales_exp = torch.exp(params["scales"])
+        opacities_sig = torch.sigmoid(params["opacities"].flatten())
+        colors = (
+            torch.cat(
+                [params["sh0"], params.get("shN", params.get("colors", torch.zeros(N, 0, 3, device=device)))],
+                dim=1,
+            ) if "sh0" in params else params["colors"]
+        )
+        sh_degree = runner.cfg.sh_degree if hasattr(runner.cfg, "sh_degree") else None
+        has_app_module = hasattr(runner, "app_module") and runner.app_module is not None
+
+        vcp_scores = torch.zeros(N, device=device)
+
+        for k, idx in enumerate(indices):
+            data = views[k]
+            gt_image = data["image"].to(device).float()
+            camtoworlds = data["camtoworld"].to(device).unsqueeze(0)
+            Ks_cam = data["K"].to(device).unsqueeze(0)
+            H, W = gt_image.shape[:2]
+
+            renders, _, render_info = rasterization(
+                means=params["means"],
+                quats=quats_norm,
+                scales=scales_exp,
+                opacities=opacities_sig,
+                colors=colors,
+                viewmats=torch.linalg.inv(camtoworlds),
+                Ks=Ks_cam,
+                width=W,
+                height=H,
+                sh_degree=sh_degree,
+                absgrad=False,
+                packed=False,
+                compact_box_beta=self.compact_box_beta,
+            )
+            rendered = renders[0]
+
+            if has_app_module:
+                try:
+                    rendered = runner.app_module(
+                        rendered.unsqueeze(0).permute(0, 3, 1, 2),
+                        torch.tensor([idx], device=device),
+                    ).permute(0, 2, 3, 1).squeeze(0)
+                except (RuntimeError, ValueError):
+                    pass
+
+            # Score this view for VCP (reuse _score_view with dummy importance)
+            dummy_importance = torch.zeros(N, device=device)
+            _, vcp_scores = self._score_view(
+                rendered, gt_image,
+                render_info[self.key_for_gradient][0],
+                render_info["radii"][0],
+                render_info["conics"][0],
+                H, W, N, dummy_importance, vcp_scores,
+            )
+
+        # Min-max normalize VCP scores
+        s_min, s_max = vcp_scores.min(), vcp_scores.max()
+        if s_max - s_min > 1e-8:
+            pruning_score = (vcp_scores - s_min) / (s_max - s_min)
+        else:
+            pruning_score = torch.zeros_like(vcp_scores)
+
+        # Prune: high VCP score OR low opacity
+        opacities_cur = torch.sigmoid(params["opacities"].flatten())
+        prune_mask = (opacities_cur < self.prune_opacity) | (pruning_score > self.tau_prune)
+
+        n_prune = prune_mask.sum().item()
+        if n_prune > 0:
+            remove(params=params, optimizers=optimizers, state=state, mask=prune_mask)
+            if self.verbose:
+                print(
+                    f"Step {step}: final VCP — {n_prune} pruned. "
                     f"Now {len(params['means'])} GSs."
                 )
 
