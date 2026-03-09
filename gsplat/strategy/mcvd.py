@@ -13,10 +13,10 @@ Note on VCD scoring architecture:
     FastGS fuses metric counting into its custom CUDA rasterizer via
     ``metric_map`` + ``atomicAdd`` during tile-based rasterization, resulting
     in 2 forward renders per VCD view (rasterize + metric). This
-    implementation uses gsplat's stock rasterizer followed by a separate
-    ``elliptical_footprint_counts`` CUDA kernel (1 render + 1 footprint
-    kernel per view). Per-call cost is comparable; the main speed lever is
-    reducing VCD call frequency via ``refine_every``.
+    implementation uses gsplat's stock rasterizer with a fused scoring
+    pipeline: 1 batched render → 1 batched ``elliptical_footprint_counts``
+    CUDA kernel → 1 batched ``fused_ssim`` call. All K views are processed
+    without any Python-level per-view loop.
 """
 
 from dataclasses import dataclass
@@ -28,6 +28,7 @@ from torch import Tensor
 from typing_extensions import Literal
 
 from fused_ssim import fused_ssim as _fused_ssim
+from fused_ssim import FusedSSIMMap as _FusedSSIMMap
 
 from .base import Strategy
 from .ops import _multinomial_sample, duplicate, remove, reset_opa, split
@@ -306,7 +307,7 @@ class MCVDStrategy(Strategy):
         vcp_scores = torch.zeros(N, device=device)
 
         if can_batch and not has_app_module:
-            # --- Batched path: single rasterization call for all K views ---
+            # --- Batched path: fully vectorized, no per-view Python loop ---
             H, W = sizes[0]
             gt_images = torch.stack(
                 [v["image"].to(device).float() for v in views]
@@ -339,15 +340,56 @@ class MCVDStrategy(Strategy):
             all_radii = render_info["radii"]  # [K, N, 2]
             all_conics = render_info["conics"]  # [K, N, 3]
 
-            # Score each view (lightweight per-view loop)
-            for k in range(K):
-                rendered = renders[k]  # [H, W, 3]
-                gt_image = gt_images[k]
+            # 1. Vectorized loss map + mask computation [K, H, W]
+            residuals = (renders - gt_images).abs().mean(dim=-1)  # [K, H, W]
+            r_min = residuals.amin(dim=(-2, -1), keepdim=True)  # [K, 1, 1]
+            r_max = residuals.amax(dim=(-2, -1), keepdim=True)  # [K, 1, 1]
+            r_range = r_max - r_min  # [K, 1, 1]
+            loss_maps = torch.where(
+                r_range > 1e-8,
+                (residuals - r_min) / r_range.clamp(min=1e-8),
+                torch.zeros_like(residuals),
+            )  # [K, H, W]
+            masks = loss_maps > self.tau_binarize  # [K, H, W] bool
 
-                importance_scores, vcp_scores = self._score_view(
-                    rendered, gt_image, all_means2d[k], all_radii[k],
-                    all_conics[k], H, W, N, importance_scores, vcp_scores,
-                )
+            # 2. Visibility per view [K, N]
+            if all_radii.dim() == 3:
+                visible = all_radii.max(dim=-1).values > 0  # [K, N]
+            else:
+                visible = all_radii > 0  # [K, N]
+
+            # 3. Single batched footprint kernel call
+            from gsplat.cuda._wrapper import elliptical_footprint_counts_batched
+
+            counts = elliptical_footprint_counts_batched(
+                all_means2d, all_conics, masks, visible,
+                mahal_cutoff=9.0,
+            )  # [K, N]
+
+            # 4. VCD importance: sum of footprint counts across K views
+            importance_scores = counts.sum(dim=0)  # [N]
+
+            # 5. VCP: per-image photometric error (batched SSIM + L1)
+            all_rendered_bchw = renders.permute(0, 3, 1, 2)  # [K, 3, H, W]
+            all_gt_bchw = gt_images.permute(0, 3, 1, 2)  # [K, 3, H, W]
+
+            l1_losses = (renders - gt_images).abs().mean(dim=(-3, -2, -1))  # [K]
+
+            _C1 = 0.01 ** 2
+            _C2 = 0.03 ** 2
+            ssim_map = _FusedSSIMMap.apply(
+                _C1, _C2, all_rendered_bchw.contiguous(),
+                all_gt_bchw, "valid", False,
+            )  # [K, C, H', W']
+            ssim_vals = ssim_map.mean(dim=(-3, -2, -1))  # [K]
+
+            photo_errors = (
+                (1.0 - self.vcp_lambda) * l1_losses
+                + self.vcp_lambda * (1.0 - ssim_vals)
+            )  # [K]
+
+            # 6. VCP scores: counts weighted by photo error, summed across views
+            vcp_scores = (counts * photo_errors.unsqueeze(1)).sum(dim=0)  # [N]
         else:
             # --- Serial path: one rasterization per view (mixed resolutions or app_module) ---
             for k, idx in enumerate(indices):
