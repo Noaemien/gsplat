@@ -315,6 +315,7 @@ def create_splats_with_optimizers(
         # TODO: check betas logic when BS is larger than 10 betas[0] will be zero.
         betas=(1 - BS * (1 - 0.9), 1 - BS * (1 - 0.999)),
     )
+    # fused=True is only valid for torch.optim.Adam; SparseAdam and SelectiveAdam reject it.
     if not (sparse_grad or visible_adam):
         optim_kwargs["fused"] = True
     optimizers = {
