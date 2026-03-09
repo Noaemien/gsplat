@@ -286,6 +286,7 @@ class MCVDStrategy(Strategy):
             # renders: [K, H, W, 3], render_info keys: [K, N, ...]
             all_means2d = render_info[self.key_for_gradient]  # [K, N, 2]
             all_radii = render_info["radii"]  # [K, N, 2]
+            all_conics = render_info["conics"]  # [K, N, 3]
 
             # Score each view (lightweight per-view loop)
             for k in range(K):
@@ -294,7 +295,7 @@ class MCVDStrategy(Strategy):
 
                 importance_scores, vcp_scores = self._score_view(
                     rendered, gt_image, all_means2d[k], all_radii[k],
-                    H, W, N, importance_scores, vcp_scores,
+                    all_conics[k], H, W, N, importance_scores, vcp_scores,
                 )
         else:
             # --- Serial path: one rasterization per view (mixed resolutions or app_module) ---
@@ -336,6 +337,7 @@ class MCVDStrategy(Strategy):
                     rendered, gt_image,
                     render_info[self.key_for_gradient][0],
                     render_info["radii"][0],
+                    render_info["conics"][0],
                     H, W, N, importance_scores, vcp_scores,
                 )
 
@@ -424,6 +426,7 @@ class MCVDStrategy(Strategy):
         gt_image: Tensor,
         means2d: Tensor,
         radii: Tensor,
+        conics: Tensor,
         H: int,
         W: int,
         N: int,
@@ -442,7 +445,7 @@ class MCVDStrategy(Strategy):
 
         mask = (loss_map > self.tau_binarize).float()  # [H, W]
 
-        # Per-Gaussian AABB overlap with mask
+        # Per-Gaussian elliptical footprint overlap with mask
         if radii.dim() == 2:
             radii_max = radii.max(dim=-1).values
         else:
@@ -451,23 +454,13 @@ class MCVDStrategy(Strategy):
         visible = radii_max > 0
         counts = None
         if visible.any():
-            vis_means = means2d[visible]
-            vis_radii = radii_max[visible]
+            from gsplat.cuda._wrapper import elliptical_footprint_counts
 
-            x_min = (vis_means[:, 0] - vis_radii).clamp(min=0).long()
-            x_max = (vis_means[:, 0] + vis_radii).clamp(max=W - 1).long()
-            y_min = (vis_means[:, 1] - vis_radii).clamp(min=0).long()
-            y_max = (vis_means[:, 1] + vis_radii).clamp(max=H - 1).long()
-
-            integral = mask.cumsum(dim=0).cumsum(dim=1)
-            integral = F.pad(integral, (1, 0, 1, 0))
-            x1 = (x_max + 1).clamp(max=W)
-            y1 = (y_max + 1).clamp(max=H)
-            counts = (
-                integral[y1, x1]
-                - integral[y_min, x1]
-                - integral[y1, x_min]
-                + integral[y_min, x_min]
+            counts = elliptical_footprint_counts(
+                means2d[visible],  # [V, 2]
+                conics[visible],   # [V, 3]
+                mask.bool(),       # [H, W]
+                mahal_cutoff=9.0,
             )
 
             importance_scores[visible] += counts
