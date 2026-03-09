@@ -377,6 +377,7 @@ class MCVDStrategy(Strategy):
 
             _C1 = 0.01 ** 2
             _C2 = 0.03 ** 2
+            # train=False: skip gradient buffers since this runs under @torch.no_grad()
             ssim_map = _FusedSSIMMap.apply(
                 _C1, _C2, all_rendered_bchw.contiguous(),
                 all_gt_bchw, "valid", False,

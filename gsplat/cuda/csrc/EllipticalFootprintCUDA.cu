@@ -1,5 +1,6 @@
 #include <ATen/Dispatch.h>
 #include <ATen/core/Tensor.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 
 #include "EllipticalFootprint.h"
@@ -88,6 +89,7 @@ void launch_elliptical_footprint_kernel(
         V, H, W,
         mahal_cutoff
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 __global__ void elliptical_footprint_batched_kernel(
@@ -185,6 +187,7 @@ void launch_elliptical_footprint_batched_kernel(
         K, N, H, W,
         mahal_cutoff
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 } // namespace gsplat
