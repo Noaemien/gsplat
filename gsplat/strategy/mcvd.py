@@ -58,7 +58,7 @@ class MCVDStrategy(Strategy):
     tau_binarize: float = 0.1
     tau_densify: float = 5.0
     tau_prune: float = 0.9
-    refine_every: int = 100
+    refine_every: int = 500
     refine_start_iter: int = 500
     refine_stop_iter: int = 15_000
     grow_grad2d: float = 0.0002
