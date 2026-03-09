@@ -19,7 +19,7 @@ from torch import Tensor
 from typing_extensions import Literal
 
 from .base import Strategy
-from .ops import duplicate, remove, split
+from .ops import _multinomial_sample, duplicate, remove, reset_opa, split
 
 
 @dataclass
@@ -425,8 +425,11 @@ class MCVDStrategy(Strategy):
             weights = 1.0 / (1e-6 + scores)
             weights[~prune_candidates] = 0.0  # only sample from candidates
 
-            if weights.sum() > 0:
-                sampled = torch.multinomial(weights, remove_budget, replacement=False)
+            n_nonzero = (weights > 0).sum().item()
+            remove_budget = min(remove_budget, n_nonzero)
+
+            if remove_budget > 0:
+                sampled = _multinomial_sample(weights, remove_budget, replacement=False)
                 final_mask = torch.zeros(n_gs, dtype=torch.bool, device=device)
                 final_mask[sampled] = True
 
@@ -444,11 +447,7 @@ class MCVDStrategy(Strategy):
                         )
 
         # Reset opacities (matching FastGS: cap at 0.8 after densification)
-        new_opa = torch.min(
-            torch.sigmoid(params["opacities"]),
-            torch.ones_like(params["opacities"]) * 0.8,
-        )
-        params["opacities"].data = torch.logit(new_opa)
+        reset_opa(params=params, optimizers=optimizers, state=state, value=0.8)
 
     def _score_view(
         self,
