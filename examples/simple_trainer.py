@@ -1467,10 +1467,11 @@ if __name__ == "__main__":
                 eval_steps=[7_000],
                 save_steps=[7_000],
                 ply_steps=[7_000],
-                compact_box_beta=0.8,
+                compact_box_beta=0.5,
                 strategy=MCVDStrategy(
                     verbose=True,
                     refine_stop_iter=5_000,
+                    compact_box_beta=0.5,
                 ),
             ),
         ),
