@@ -573,4 +573,13 @@ at::Tensor elliptical_footprint(
     float mahal_cutoff
 );
 
+// Batched elliptical footprint: all K views in a single kernel launch.
+at::Tensor elliptical_footprint_batched(
+    const at::Tensor means2d, // [K, N, 2]
+    const at::Tensor conics,  // [K, N, 3]
+    const at::Tensor masks,   // [K, H, W] bool
+    const at::Tensor visible, // [K, N] bool
+    float mahal_cutoff
+);
+
 } // namespace gsplat

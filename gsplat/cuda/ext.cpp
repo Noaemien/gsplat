@@ -73,6 +73,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rasterize_to_pixels_from_world_3dgs_bwd", &gsplat::rasterize_to_pixels_from_world_3dgs_bwd);
 
     m.def("elliptical_footprint", &gsplat::elliptical_footprint);
+    m.def("elliptical_footprint_batched", &gsplat::elliptical_footprint_batched);
 
     // Cameras from 3DGUT
     py::enum_<ShutterType>(m, "ShutterType")

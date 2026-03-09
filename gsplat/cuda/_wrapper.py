@@ -165,6 +165,27 @@ def elliptical_footprint_counts(
     )
 
 
+def elliptical_footprint_counts_batched(
+    means2d: Tensor,  # [K, N, 2]
+    conics: Tensor,  # [K, N, 3]
+    masks: Tensor,  # [K, H, W] bool
+    visible: Tensor,  # [K, N] bool
+    mahal_cutoff: float = 9.0,
+) -> Tensor:
+    """Batched footprint counting: all K views in a single CUDA kernel launch.
+
+    Returns [K, N] counts — the number of mask pixels inside each Gaussian's
+    elliptical footprint for each view.
+    """
+    return _make_lazy_cuda_func("elliptical_footprint_batched")(
+        means2d.contiguous(),
+        conics.contiguous(),
+        masks.contiguous(),
+        visible.contiguous(),
+        mahal_cutoff,
+    )
+
+
 def spherical_harmonics(
     degrees_to_use: int,
     dirs: Tensor,  # [..., 3]
