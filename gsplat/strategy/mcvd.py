@@ -70,6 +70,29 @@ class MCVDStrategy(Strategy):
     verbose: bool = False
     key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
     compact_box_beta: float = 0.5
+    optim_step_interval_2: int = 32
+    optim_step_interval_3: int = 64
+    sh_step_interval: int = 16
+
+    def should_step_optimizers(self, step: int, max_steps: int) -> Tuple[bool, bool]:
+        """Return (should_step_main, should_step_sh) for this training step.
+
+        Implements FastGS's progressive optimizer scheduling:
+        - Phase 1 (before refine_stop_iter): every step, SH every sh_step_interval
+        - Phase 2 (refine_stop_iter to 2/3 max_steps): every optim_step_interval_2
+        - Phase 3 (after 2/3 max_steps): every optim_step_interval_3
+        """
+        phase2_start = self.refine_stop_iter
+        phase3_start = int(max_steps * 2 / 3)
+
+        if step <= phase2_start:
+            return True, (step % self.sh_step_interval == 0)
+        elif step <= phase3_start:
+            interval = self.optim_step_interval_2
+            return (step % interval == 0), (step % interval == 0)
+        else:
+            interval = self.optim_step_interval_3
+            return (step % interval == 0), (step % interval == 0)
 
     def check_sanity(
         self,

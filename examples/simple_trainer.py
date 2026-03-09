@@ -990,13 +990,26 @@ class Runner:
                 else:
                     visibility_mask = (info["radii"] > 0).all(-1).any(0)
 
-            # optimize
-            for optimizer in self.optimizers.values():
-                if cfg.visible_adam:
-                    optimizer.step(visibility_mask)
-                else:
-                    optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
+            # optimize (with progressive scheduling for MCVD)
+            should_step = True
+            should_step_sh = True
+            if isinstance(self.cfg.strategy, MCVDStrategy):
+                should_step, should_step_sh = self.cfg.strategy.should_step_optimizers(step, max_steps)
+
+            if should_step:
+                for key, optimizer in self.optimizers.items():
+                    if key in ("sh0", "shN") and not should_step_sh:
+                        optimizer.zero_grad(set_to_none=True)
+                        continue
+                    if cfg.visible_adam:
+                        optimizer.step(visibility_mask)
+                    else:
+                        optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+            else:
+                for optimizer in self.optimizers.values():
+                    optimizer.zero_grad(set_to_none=True)
+
             for optimizer in self.pose_optimizers:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
