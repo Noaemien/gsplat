@@ -565,4 +565,12 @@ rasterize_to_pixels_from_world_3dgs_bwd(
     const at::Tensor v_render_alphas  // [..., C, image_height, image_width, 1]
 );
 
+// Elliptical footprint overlap counting for VCD/VCP scoring.
+at::Tensor elliptical_footprint(
+    const at::Tensor means2d, // [V, 2]
+    const at::Tensor conics,  // [V, 3]
+    const at::Tensor mask,    // [H, W] bool
+    float mahal_cutoff
+);
+
 } // namespace gsplat

@@ -1,0 +1,93 @@
+#include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
+#include <c10/cuda/CUDAStream.h>
+
+#include "EllipticalFootprint.h"
+
+namespace gsplat {
+
+__global__ void elliptical_footprint_kernel(
+    const float *__restrict__ means2d, // [V, 2]
+    const float *__restrict__ conics,  // [V, 3] upper-tri of Σ⁻¹: [a, b, c]
+    const bool *__restrict__ mask,     // [H, W]
+    float *__restrict__ counts,        // [V]
+    int V,
+    int H,
+    int W,
+    float mahal_cutoff
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= V)
+        return;
+
+    float mx = means2d[idx * 2];
+    float my = means2d[idx * 2 + 1];
+    // conics = Σ⁻¹ upper triangle: [[a, b], [b, c]]
+    float ia = conics[idx * 3];
+    float ib = conics[idx * 3 + 1];
+    float ic = conics[idx * 3 + 2];
+
+    // Invert Σ⁻¹ → Σ for AABB computation
+    float det_inv = ia * ic - ib * ib;
+    if (det_inv <= 0.0f) {
+        counts[idx] = 0.0f;
+        return;
+    }
+    float inv_det_inv = 1.0f / det_inv;
+    float s00 = ic * inv_det_inv; // Σ[0,0]
+    float s11 = ia * inv_det_inv; // Σ[1,1]
+
+    // Tight AABB from covariance diagonal
+    float hx = sqrtf(mahal_cutoff * s00);
+    float hy = sqrtf(mahal_cutoff * s11);
+
+    int x0 = max(0, (int)floorf(mx - hx));
+    int x1 = min(W, (int)ceilf(mx + hx));
+    int y0 = max(0, (int)floorf(my - hy));
+    int y1 = min(H, (int)ceilf(my + hy));
+
+    float count = 0.0f;
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            if (!mask[y * W + x])
+                continue;
+            float dx = (float)x - mx;
+            float dy = (float)y - my;
+            float d2 = ia * dx * dx + 2.0f * ib * dx * dy + ic * dy * dy;
+            if (d2 <= mahal_cutoff) {
+                count += 1.0f;
+            }
+        }
+    }
+    counts[idx] = count;
+}
+
+void launch_elliptical_footprint_kernel(
+    const at::Tensor means2d,
+    const at::Tensor conics,
+    const at::Tensor mask,
+    at::Tensor counts,
+    float mahal_cutoff
+) {
+    int V = means2d.size(0);
+    if (V == 0)
+        return;
+
+    int H = mask.size(0);
+    int W = mask.size(1);
+
+    dim3 threads(256);
+    dim3 grid((V + threads.x - 1) / threads.x);
+
+    elliptical_footprint_kernel<<<grid, threads, 0,
+                                  at::cuda::getCurrentCUDAStream()>>>(
+        means2d.data_ptr<float>(),
+        conics.data_ptr<float>(),
+        mask.data_ptr<bool>(),
+        counts.data_ptr<float>(),
+        V, H, W,
+        mahal_cutoff
+    );
+}
+
+} // namespace gsplat

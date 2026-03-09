@@ -148,6 +148,23 @@ def adam(
     )
 
 
+def elliptical_footprint_counts(
+    means2d: Tensor,  # [V, 2]
+    conics: Tensor,  # [V, 3]
+    mask: Tensor,  # [H, W] bool
+    mahal_cutoff: float = 9.0,
+) -> Tensor:
+    """Count mask pixels inside each Gaussian's elliptical footprint.
+
+    Uses Mahalanobis distance with the inverse covariance (conics) to test
+    pixel membership, giving tighter overlap counts than AABB for elongated
+    Gaussians. Intended for VCD/VCP importance scoring only.
+    """
+    return _make_lazy_cuda_func("elliptical_footprint")(
+        means2d.contiguous(), conics.contiguous(), mask.contiguous(), mahal_cutoff
+    )
+
+
 def spherical_harmonics(
     degrees_to_use: int,
     dirs: Tensor,  # [..., 3]
