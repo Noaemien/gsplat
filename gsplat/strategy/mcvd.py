@@ -8,6 +8,15 @@ consistent pruning) from:
 
 All code is original, written against gsplat's Strategy API and the published
 paper. No code from the FastGS repository was referenced or copied.
+
+Note on VCD scoring architecture:
+    FastGS fuses metric counting into its custom CUDA rasterizer via
+    ``metric_map`` + ``atomicAdd`` during tile-based rasterization, resulting
+    in 2 forward renders per VCD view (rasterize + metric). This
+    implementation uses gsplat's stock rasterizer followed by a separate
+    ``elliptical_footprint_counts`` CUDA kernel (1 render + 1 footprint
+    kernel per view). Per-call cost is comparable; the main speed lever is
+    reducing VCD call frequency via ``refine_every``.
 """
 
 from dataclasses import dataclass
