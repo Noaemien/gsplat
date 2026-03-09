@@ -310,13 +310,17 @@ def create_splats_with_optimizers(
         optimizer_class = SelectiveAdam
     else:
         optimizer_class = torch.optim.Adam
+    optim_kwargs = dict(
+        eps=1e-15 / math.sqrt(BS),
+        # TODO: check betas logic when BS is larger than 10 betas[0] will be zero.
+        betas=(1 - BS * (1 - 0.9), 1 - BS * (1 - 0.999)),
+    )
+    if not (sparse_grad or visible_adam):
+        optim_kwargs["fused"] = True
     optimizers = {
         name: optimizer_class(
             [{"params": splats[name], "lr": lr * math.sqrt(BS), "name": name}],
-            eps=1e-15 / math.sqrt(BS),
-            # TODO: check betas logic when BS is larger than 10 betas[0] will be zero.
-            betas=(1 - BS * (1 - 0.9), 1 - BS * (1 - 0.999)),
-            fused=True,
+            **optim_kwargs,
         )
         for name, _, lr in params
     }
