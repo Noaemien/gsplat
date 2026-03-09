@@ -443,7 +443,7 @@ class MCVDStrategy(Strategy):
         else:
             loss_map = torch.zeros_like(residual)
 
-        mask = (loss_map > self.tau_binarize).float()  # [H, W]
+        mask = loss_map > self.tau_binarize  # [H, W] bool
 
         # Per-Gaussian elliptical footprint overlap with mask
         if radii.dim() == 2:
@@ -459,7 +459,7 @@ class MCVDStrategy(Strategy):
             counts = elliptical_footprint_counts(
                 means2d[visible],  # [V, 2]
                 conics[visible],   # [V, 3]
-                mask.bool(),       # [H, W]
+                mask,              # [H, W] bool
                 mahal_cutoff=9.0,
             )
 

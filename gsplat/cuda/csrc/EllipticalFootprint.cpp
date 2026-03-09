@@ -28,8 +28,11 @@ at::Tensor elliptical_footprint(
     TORCH_CHECK(mask.dim() == 2, "mask must be [H, W]");
     TORCH_CHECK(means2d.size(0) == conics.size(0),
                 "means2d and conics must have same first dimension");
+    TORCH_CHECK(mask.scalar_type() == at::kBool,
+                "mask must be a bool tensor");
 
-    at::Tensor counts = at::zeros({means2d.size(0)}, means2d.options());
+    at::Tensor counts = at::zeros(
+        {means2d.size(0)}, means2d.options().dtype(at::kFloat));
     launch_elliptical_footprint_kernel(means2d, conics, mask, counts,
                                        mahal_cutoff);
     return counts;
