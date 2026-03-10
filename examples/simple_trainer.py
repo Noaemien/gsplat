@@ -760,8 +760,9 @@ class Runner:
 
         # Training loop.
         global_tic = time.time()
-        pbar = tqdm.tqdm(range(init_step, max_steps))
-        for step in pbar:
+        log_every = 50
+        log_tic = time.time()
+        for step in range(init_step, max_steps):
             if not cfg.disable_viewer:
                 while self.viewer.state == "paused":
                     time.sleep(0.01)
@@ -886,14 +887,18 @@ class Runner:
 
             loss.backward()
 
-            desc = f"loss={loss.item():.3f}| " f"sh degree={sh_degree_to_use}| "
-            if cfg.depth_loss:
-                desc += f"depth loss={depthloss.item():.6f}| "
-            if cfg.pose_opt and cfg.pose_noise:
-                # monitor the pose error if we inject noise
-                pose_err = F.l1_loss(camtoworlds_gt, camtoworlds)
-                desc += f"pose err={pose_err.item():.6f}| "
-            pbar.set_description(desc)
+            if step % log_every == 0:
+                now = time.time()
+                elapsed = now - log_tic
+                it_s = log_every / elapsed if elapsed > 0 else 0
+                log_tic = now
+                desc = f"[{step}/{max_steps}] loss={loss.item():.3f}| sh_degree={sh_degree_to_use}| {it_s:.1f} it/s"
+                if cfg.depth_loss:
+                    desc += f"| depth_loss={depthloss.item():.6f}"
+                if cfg.pose_opt and cfg.pose_noise:
+                    pose_err = F.l1_loss(camtoworlds_gt, camtoworlds)
+                    desc += f"| pose_err={pose_err.item():.6f}"
+                print(desc)
 
             # write images (gt and render)
             # if world_rank == 0 and step % 800 == 0:
