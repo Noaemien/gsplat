@@ -122,6 +122,7 @@ projection_ewa_3dgs_fused_fwd(
     const float far_plane,
     const float radius_clip,
     const float compact_box_beta,
+    const float cb_tau_alpha,
     const bool calc_compensations,
     const CameraModelType camera_model
 ) {
@@ -178,6 +179,7 @@ projection_ewa_3dgs_fused_fwd(
         far_plane,
         radius_clip,
         compact_box_beta,
+        cb_tau_alpha,
         camera_model,
         // outputs
         radii,
@@ -307,6 +309,7 @@ projection_ewa_3dgs_packed_fwd(
     const float far_plane,
     const float radius_clip,
     const float compact_box_beta,
+    const float cb_tau_alpha,
     const bool calc_compensations,
     const CameraModelType camera_model
 ) {
@@ -353,6 +356,7 @@ projection_ewa_3dgs_packed_fwd(
             far_plane,
             radius_clip,
             compact_box_beta,
+            cb_tau_alpha,
             c10::nullopt, // block_accum
             camera_model,
             // outputs
@@ -407,6 +411,7 @@ projection_ewa_3dgs_packed_fwd(
             far_plane,
             radius_clip,
             compact_box_beta,
+            cb_tau_alpha,
             block_accum,
             camera_model,
             // outputs

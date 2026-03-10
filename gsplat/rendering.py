@@ -143,6 +143,7 @@ def rasterization(
     rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
     viewmats_rs: Optional[Tensor] = None,  # [..., C, 4, 4]
     compact_box_beta: float = 1.0,
+    cb_tau_alpha: float = 1.0 / 255.0,
 ) -> Tuple[Tensor, Tensor, Dict]:
     """Rasterize a set of 3D Gaussians (N) to a batch of image planes (C).
 
@@ -501,6 +502,7 @@ def rasterization(
             camera_model=camera_model,
             opacities=opacities,  # use opacities to compute a tigher bound for radii.
             compact_box_beta=compact_box_beta,
+            cb_tau_alpha=cb_tau_alpha,
         )
 
     if packed:

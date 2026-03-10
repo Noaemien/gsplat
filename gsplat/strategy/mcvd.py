@@ -82,6 +82,7 @@ class MCVDStrategy(Strategy):
     verbose: bool = False
     key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
     compact_box_beta: float = 0.5
+    cb_tau_alpha: float = 1.0 / 255.0
     scoring_threshold_abs: float = 0.05
     scoring_scale: float = 0.5
     scoring_sh_degree: int = 1
@@ -348,6 +349,7 @@ class MCVDStrategy(Strategy):
                 absgrad=False,
                 packed=False,
                 compact_box_beta=self.compact_box_beta,
+                cb_tau_alpha=self.cb_tau_alpha,
             )
             # renders: [K, H_s, W_s, 3], render_info keys: [K, N, ...]
             all_means2d = render_info[self.key_for_gradient]  # [K, N, 2]
@@ -691,6 +693,7 @@ class MCVDStrategy(Strategy):
                 absgrad=False,
                 packed=False,
                 compact_box_beta=self.compact_box_beta,
+                cb_tau_alpha=self.cb_tau_alpha,
             )
             rendered = renders[0]
 

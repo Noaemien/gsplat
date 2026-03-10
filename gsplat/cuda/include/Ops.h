@@ -60,6 +60,7 @@ projection_ewa_3dgs_fused_fwd(
     const float far_plane,
     const float radius_clip,
     const float compact_box_beta,
+    const float cb_tau_alpha,
     const bool calc_compensations,
     const CameraModelType camera_model
 );
@@ -121,6 +122,7 @@ projection_ewa_3dgs_packed_fwd(
     const float far_plane,
     const float radius_clip,
     const float compact_box_beta,
+    const float cb_tau_alpha,
     const bool calc_compensations,
     const CameraModelType camera_model
 );

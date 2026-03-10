@@ -128,6 +128,8 @@ class Config:
     antialiased: bool = False
     # Compact bounding box beta (FastGS). 1.0 = standard, 0.8 = tighter boxes.
     compact_box_beta: float = 1.0
+    # CB alpha threshold for opacity-aware bounding box. Default: 1/255 (matches ALPHA_THRESHOLD).
+    cb_tau_alpha: float = 1.0 / 255.0
 
     # Use random background for training to discourage transparency
     random_bkgd: bool = False
@@ -629,6 +631,7 @@ class Runner:
             with_ut=self.cfg.with_ut,
             with_eval3d=self.cfg.with_eval3d,
             compact_box_beta=self.cfg.compact_box_beta,
+            cb_tau_alpha=self.cfg.cb_tau_alpha,
             **kwargs,
         )
         if masks is not None:

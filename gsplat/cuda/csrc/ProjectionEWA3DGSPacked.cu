@@ -32,6 +32,7 @@ __global__ void projection_ewa_3dgs_packed_fwd_kernel(
     const float far_plane,
     const float radius_clip,
     const float compact_box_beta,
+    const float cb_tau_alpha,
     const int32_t
         *__restrict__ block_accum, // [B * C * blocks_per_row] packing helper
     const CameraModelType camera_model,
@@ -185,16 +186,15 @@ __global__ void projection_ewa_3dgs_packed_fwd_kernel(
             if (compensations != nullptr) {
                 // we assume compensation term will be applied later on.
                 opacity *= compensation;
-            }    
+            }
             if (opacity < ALPHA_THRESHOLD) {
                 valid = false;
             }
-            // Compute opacity-aware bounding box.
-            // https://arxiv.org/pdf/2402.00525 Section B.2
-            extend = min(extend, sqrt(2.0f * __logf(opacity / ALPHA_THRESHOLD)));
+            // Compact bounding box: scale Mahalanobis cutoff directly (FastGS CB)
+            float d_sq = compact_box_beta * 2.0f * __logf(opacity / cb_tau_alpha);
+            d_sq = min(d_sq, 3.33f * 3.33f); // safety cap
+            extend = sqrtf(max(0.0f, d_sq));
         }
-        // Apply compact bounding box scaling (FastGS, Ren et al. 2025)
-        extend *= compact_box_beta;
 
         // compute tight rectangular bounding box (non differentiable)
         // https://arxiv.org/pdf/2402.00525
@@ -282,6 +282,7 @@ void launch_projection_ewa_3dgs_packed_fwd_kernel(
     const float far_plane,
     const float radius_clip,
     const float compact_box_beta,
+    const float cb_tau_alpha,
     const at::optional<at::Tensor>
         block_accum, // [B * C * blocks_per_row] packing helper
     const CameraModelType camera_model,
@@ -345,6 +346,7 @@ void launch_projection_ewa_3dgs_packed_fwd_kernel(
                     far_plane,
                     radius_clip,
                     compact_box_beta,
+                    cb_tau_alpha,
                     block_accum.has_value()
                         ? block_accum.value().data_ptr<int32_t>()
                         : nullptr,
