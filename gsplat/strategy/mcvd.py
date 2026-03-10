@@ -82,6 +82,7 @@ class MCVDStrategy(Strategy):
     verbose: bool = False
     key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
     compact_box_beta: float = 0.5
+    scoring_threshold_abs: float = 0.05
     optim_step_interval_2: int = 32
     optim_step_interval_3: int = 64
     sh_step_interval: int = 16
@@ -301,12 +302,11 @@ class MCVDStrategy(Strategy):
             ) if "sh0" in params else params["colors"]
         )
         sh_degree = runner.cfg.sh_degree if hasattr(runner.cfg, "sh_degree") else None
-        has_app_module = hasattr(runner, "app_module") and runner.app_module is not None
 
         importance_scores = torch.zeros(N, device=device)
         vcp_scores = torch.zeros(N, device=device)
 
-        if can_batch and not has_app_module:
+        if can_batch:
             # --- Batched path: fully vectorized, no per-view Python loop ---
             H, W = sizes[0]
             gt_images = torch.stack(
@@ -340,17 +340,16 @@ class MCVDStrategy(Strategy):
             all_radii = render_info["radii"]  # [K, N, 2]
             all_conics = render_info["conics"]  # [K, N, 3]
 
-            # 1. Vectorized loss map + mask computation [K, H, W]
-            residuals = (renders - gt_images).abs().mean(dim=-1)  # [K, H, W]
-            r_min = residuals.amin(dim=(-2, -1), keepdim=True)  # [K, 1, 1]
-            r_max = residuals.amax(dim=(-2, -1), keepdim=True)  # [K, 1, 1]
-            r_range = r_max - r_min  # [K, 1, 1]
-            loss_maps = torch.where(
-                r_range > 1e-8,
-                (residuals - r_min) / r_range.clamp(min=1e-8),
-                torch.zeros_like(residuals),
-            )  # [K, H, W]
-            masks = loss_maps > self.tau_binarize  # [K, H, W] bool
+            # 1. Fused loss map: bilateral grid correction + L1 + binarize
+            baked_grids = None
+            if hasattr(runner, "bake_color_grid"):
+                frame_ids = [v.get("image_id", indices[k]) for k, v in enumerate(views)]
+                baked_grids = runner.bake_color_grid(frame_ids, device)
+
+            from gsplat.cuda._wrapper import loss_map_generation
+            masks = loss_map_generation(
+                renders[..., :3], gt_images, baked_grids, self.scoring_threshold_abs
+            )  # [K, H, W] bool
 
             # 2. Visibility per view [K, N]
             if all_radii.dim() == 3:
@@ -392,7 +391,7 @@ class MCVDStrategy(Strategy):
             # 6. VCP scores: counts weighted by photo error, summed across views
             vcp_scores = (counts * photo_errors.unsqueeze(1)).sum(dim=0)  # [N]
         else:
-            # --- Serial path: one rasterization per view (mixed resolutions or app_module) ---
+            # --- Serial path: one rasterization per view (mixed resolutions) ---
             for k, idx in enumerate(indices):
                 data = views[k]
                 gt_image = data["image"].to(device).float() / 255.0
@@ -416,16 +415,6 @@ class MCVDStrategy(Strategy):
                     compact_box_beta=self.compact_box_beta,
                 )
                 rendered = renders[0]
-
-                if has_app_module:
-                    try:
-                        rendered = runner.app_module(
-                            rendered.unsqueeze(0).permute(0, 3, 1, 2),
-                            torch.tensor([idx], device=device),
-                        ).permute(0, 2, 3, 1).squeeze(0)
-                    except (RuntimeError, ValueError) as exc:
-                        if self.verbose:
-                            print(f"Warning: bilateral grid correction failed, using raw render: {exc}")
 
                 importance_scores, vcp_scores = self._score_view(
                     rendered, gt_image,
@@ -554,14 +543,7 @@ class MCVDStrategy(Strategy):
         """Score a single view for VCD importance and VCP photometric error."""
         # --- VCD: compute importance score ---
         residual = (rendered - gt_image).abs().mean(dim=-1)  # [H, W]
-
-        r_min, r_max = residual.min(), residual.max()
-        if r_max - r_min > 1e-8:
-            loss_map = (residual - r_min) / (r_max - r_min)
-        else:
-            loss_map = torch.zeros_like(residual)
-
-        mask = loss_map > self.tau_binarize  # [H, W] bool
+        mask = residual > self.scoring_threshold_abs  # [H, W] bool
 
         # Per-Gaussian elliptical footprint overlap with mask
         if radii.dim() == 2:
@@ -647,7 +629,6 @@ class MCVDStrategy(Strategy):
             ) if "sh0" in params else params["colors"]
         )
         sh_degree = runner.cfg.sh_degree if hasattr(runner.cfg, "sh_degree") else None
-        has_app_module = hasattr(runner, "app_module") and runner.app_module is not None
 
         vcp_scores = torch.zeros(N, device=device)
 
@@ -674,15 +655,6 @@ class MCVDStrategy(Strategy):
                 compact_box_beta=self.compact_box_beta,
             )
             rendered = renders[0]
-
-            if has_app_module:
-                try:
-                    rendered = runner.app_module(
-                        rendered.unsqueeze(0).permute(0, 3, 1, 2),
-                        torch.tensor([idx], device=device),
-                    ).permute(0, 2, 3, 1).squeeze(0)
-                except (RuntimeError, ValueError):
-                    pass
 
             # Score this view for VCP (reuse _score_view with dummy importance)
             dummy_importance = torch.zeros(N, device=device)

@@ -676,6 +676,23 @@ class Runner:
 
         return render_colors, render_alphas, info
 
+    @torch.no_grad()
+    def bake_color_grid(self, frame_indices, device):
+        """Bake bilateral grid to spatial-only (K, 12, gH, gW) by averaging luma dim.
+
+        Args:
+            frame_indices: list[int] or Tensor of frame indices.
+            device: target device.
+
+        Returns:
+            (K, 12, gH, gW) tensor, or None if no bilateral grid.
+        """
+        if self.cfg.post_processing != "bilateral_grid" or self.post_processing_module is None:
+            return None
+        # self.post_processing_module.grids: (N_frames, 12, L, gH, gW)
+        grids = self.post_processing_module.grids[frame_indices]  # (K, 12, L, gH, gW)
+        return grids.mean(dim=2).to(device)  # (K, 12, gH, gW) — average out luma
+
     def train(self):
         cfg = self.cfg
         device = self.device
