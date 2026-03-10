@@ -582,6 +582,7 @@ class Runner:
         frame_idcs: Optional[Tensor] = None,
         camera_idcs: Optional[Tensor] = None,
         exposure: Optional[Tensor] = None,
+        absgrad: Optional[bool] = None,
         **kwargs,
     ) -> Tuple[Tensor, Tensor, Dict]:
         means = self.splats["means"]  # [N, 3]
@@ -620,9 +621,13 @@ class Runner:
             height=height,
             packed=self.cfg.packed,
             absgrad=(
-                self.cfg.strategy.absgrad
-                if isinstance(self.cfg.strategy, (DefaultStrategy, MCVDStrategy))
-                else False
+                absgrad
+                if absgrad is not None
+                else (
+                    self.cfg.strategy.absgrad
+                    if isinstance(self.cfg.strategy, (DefaultStrategy, MCVDStrategy))
+                    else False
+                )
             ),
             sparse_grad=self.cfg.sparse_grad,
             rasterize_mode=rasterize_mode,
@@ -827,6 +832,11 @@ class Runner:
             sh_degree_to_use = min(step // cfg.sh_degree_interval, cfg.sh_degree)
 
             # forward
+            _use_absgrad = (
+                isinstance(cfg.strategy, (DefaultStrategy, MCVDStrategy))
+                and cfg.strategy.absgrad
+                and step <= getattr(cfg.strategy, "refine_stop_iter", float("inf"))
+            )
             renders, alphas, info = self.rasterize_splats(
                 camtoworlds=camtoworlds,
                 Ks=Ks,
@@ -841,6 +851,7 @@ class Runner:
                 frame_idcs=image_ids,
                 camera_idcs=data["camera_idx"].to(device),
                 exposure=exposure,
+                absgrad=_use_absgrad,
             )
             if _do_profile:
                 torch.cuda.synchronize()
