@@ -310,7 +310,7 @@ class MCVDStrategy(Strategy):
             # --- Batched path: fully vectorized, no per-view Python loop ---
             H, W = sizes[0]
             gt_images = torch.stack(
-                [v["image"].to(device).float() for v in views]
+                [v["image"].to(device).float() / 255.0 for v in views]
             )  # [K, H, W, 3]
             camtoworlds = torch.stack(
                 [v["camtoworld"].to(device) for v in views]
@@ -395,7 +395,7 @@ class MCVDStrategy(Strategy):
             # --- Serial path: one rasterization per view (mixed resolutions or app_module) ---
             for k, idx in enumerate(indices):
                 data = views[k]
-                gt_image = data["image"].to(device).float()
+                gt_image = data["image"].to(device).float() / 255.0
                 camtoworlds = data["camtoworld"].to(device).unsqueeze(0)
                 Ks_cam = data["K"].to(device).unsqueeze(0)
                 H, W = gt_image.shape[:2]
@@ -653,7 +653,7 @@ class MCVDStrategy(Strategy):
 
         for k, idx in enumerate(indices):
             data = views[k]
-            gt_image = data["image"].to(device).float()
+            gt_image = data["image"].to(device).float() / 255.0
             camtoworlds = data["camtoworld"].to(device).unsqueeze(0)
             Ks_cam = data["K"].to(device).unsqueeze(0)
             H, W = gt_image.shape[:2]
