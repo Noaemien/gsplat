@@ -639,9 +639,6 @@ class Runner:
             cb_tau_alpha=self.cfg.cb_tau_alpha,
             **kwargs,
         )
-        if masks is not None:
-            render_colors[~masks] = 0
-
         if self.cfg.post_processing is not None:
             # Create pixel coordinates [H, W, 2] with +0.5 center offset (cached)
             cache_key = (height, width)
@@ -865,6 +862,12 @@ class Runner:
             if cfg.random_bkgd:
                 bkgd = torch.rand(1, 3, device=device)
                 colors = colors + bkgd * (1.0 - alphas)
+
+            # Apply masks to both sides so masked regions contribute zero loss
+            if masks is not None:
+                mask3d = masks.unsqueeze(-1)  # [1, H, W, 1]
+                colors = colors * mask3d
+                pixels = pixels * mask3d
 
             self.cfg.strategy.step_pre_backward(
                 params=self.splats,
