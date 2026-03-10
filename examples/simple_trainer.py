@@ -897,7 +897,7 @@ class Runner:
             if step % log_every == 0:
                 now = time.time()
                 elapsed = now - log_tic
-                it_s = log_every / elapsed if elapsed > 0 else 0
+                it_s = log_every / elapsed if step > init_step and elapsed > 0 else 0
                 log_tic = now
                 desc = f"[{step}/{max_steps}] loss={loss.item():.3f}| sh_degree={sh_degree_to_use}| {it_s:.1f} it/s"
                 if cfg.depth_loss:
