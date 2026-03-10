@@ -932,12 +932,17 @@ class Runner:
                     desc += f"| pose_err={pose_err.item():.6f}"
                 print(desc)
                 if _do_profile:
+                    _total = (_t8 - _t0) * 1000
                     print(f"  PROFILE [{step}] res={height}x{width} gs={len(self.splats['means'])} "
                           f"dataload={(_t1-_t0)*1000:.1f}ms "
                           f"to_device={(_t2-_t1)*1000:.1f}ms "
                           f"forward={(_t3-_t2)*1000:.1f}ms "
                           f"loss={(_t4-_t3)*1000:.1f}ms "
-                          f"backward={(_t5-_t4)*1000:.1f}ms")
+                          f"backward={(_t5-_t4)*1000:.1f}ms "
+                          f"log+tb={(_t6-_t5)*1000:.1f}ms "
+                          f"optim={(_t7-_t6)*1000:.1f}ms "
+                          f"strategy={(_t8-_t7)*1000:.1f}ms "
+                          f"total={_total:.1f}ms")
 
             # write images (gt and render)
             # if world_rank == 0 and step % 800 == 0:
@@ -1059,6 +1064,10 @@ class Runner:
                 else:
                     visibility_mask = (info["radii"] > 0).all(-1).any(0)
 
+            if _do_profile:
+                torch.cuda.synchronize()
+                _t6 = time.time()
+
             # optimize (with progressive scheduling for MCVD)
             should_step = True
             should_step_sh = True
@@ -1091,6 +1100,10 @@ class Runner:
             for scheduler in schedulers:
                 scheduler.step()
 
+            if _do_profile:
+                torch.cuda.synchronize()
+                _t7 = time.time()
+
             # Run post-backward steps after backward and optimizer
             if isinstance(self.cfg.strategy, DefaultStrategy):
                 self.cfg.strategy.step_post_backward(
@@ -1121,6 +1134,10 @@ class Runner:
                 )
             else:
                 assert_never(self.cfg.strategy)
+
+            if _do_profile:
+                torch.cuda.synchronize()
+                _t8 = time.time()
 
             # eval the full set
             if step in [i - 1 for i in cfg.eval_steps]:
