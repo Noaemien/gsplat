@@ -186,6 +186,47 @@ def elliptical_footprint_counts_batched(
     )
 
 
+def loss_map_generation(
+    rendered: Tensor,      # [K, H, W, 3] or [H, W, 3]
+    gt: Tensor,            # same shape as rendered
+    grids: Optional[Tensor] = None,  # [K, 12, gH, gW] baked bilateral grid
+    threshold: float = 0.05,
+) -> Tensor:
+    """Fused loss map generation: bilateral grid color correction + L1 + binarize.
+
+    Computes per-pixel L1 residual between (optionally color-corrected) rendered
+    and GT images, then binarizes with an absolute threshold. All in one CUDA
+    kernel launch.
+
+    Args:
+        rendered: Rendered RGB images in [0,1]. [K, H, W, 3] or [H, W, 3].
+        gt: Ground truth RGB images in [0,1]. Same shape as rendered.
+        grids: Baked bilateral grid (luma-averaged). [K, 12, gH, gW] or None.
+        threshold: Absolute L1 threshold for binarization. Default: 0.05.
+
+    Returns:
+        Boolean mask tensor. [K, H, W] or [H, W].
+    """
+    squeezed = False
+    if rendered.dim() == 3:
+        rendered = rendered.unsqueeze(0)
+        gt = gt.unsqueeze(0)
+        if grids is not None:
+            grids = grids.unsqueeze(0)
+        squeezed = True
+
+    result = _make_lazy_cuda_func("loss_map_generation")(
+        rendered.contiguous(),
+        gt.contiguous(),
+        grids.contiguous() if grids is not None else None,
+        threshold,
+    )
+
+    if squeezed:
+        result = result.squeeze(0)
+    return result
+
+
 def spherical_harmonics(
     degrees_to_use: int,
     dirs: Tensor,  # [..., 3]

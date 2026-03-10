@@ -582,4 +582,12 @@ at::Tensor elliptical_footprint_batched(
     float mahal_cutoff
 );
 
+// Fused loss map generation: bilateral grid correction + L1 residual + binarize.
+at::Tensor loss_map_generation(
+    const at::Tensor rendered,            // [K, H, W, 3]
+    const at::Tensor gt,                  // [K, H, W, 3]
+    const at::optional<at::Tensor> grids, // [K, 12, gH, gW] or nullopt
+    float threshold
+);
+
 } // namespace gsplat

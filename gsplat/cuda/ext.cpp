@@ -74,6 +74,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     m.def("elliptical_footprint", &gsplat::elliptical_footprint);
     m.def("elliptical_footprint_batched", &gsplat::elliptical_footprint_batched);
+    m.def("loss_map_generation", &gsplat::loss_map_generation);
 
     // Cameras from 3DGUT
     py::enum_<ShutterType>(m, "ShutterType")
