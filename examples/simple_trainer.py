@@ -638,13 +638,16 @@ class Runner:
             render_colors[~masks] = 0
 
         if self.cfg.post_processing is not None:
-            # Create pixel coordinates [H, W, 2] with +0.5 center offset
-            pixel_y, pixel_x = torch.meshgrid(
-                torch.arange(height, device=self.device) + 0.5,
-                torch.arange(width, device=self.device) + 0.5,
-                indexing="ij",
-            )
-            pixel_coords = torch.stack([pixel_x, pixel_y], dim=-1)  # [H, W, 2]
+            # Create pixel coordinates [H, W, 2] with +0.5 center offset (cached)
+            cache_key = (height, width)
+            if not hasattr(self, '_pixel_coords_cache') or self._pixel_coords_cache[0] != cache_key:
+                pixel_y, pixel_x = torch.meshgrid(
+                    torch.arange(height, device=self.device) + 0.5,
+                    torch.arange(width, device=self.device) + 0.5,
+                    indexing="ij",
+                )
+                self._pixel_coords_cache = (cache_key, torch.stack([pixel_x, pixel_y], dim=-1))
+            pixel_coords = self._pixel_coords_cache[1]
 
             # Split RGB from extra channels (e.g. depth) for post-processing
             rgb = render_colors[..., :3]
