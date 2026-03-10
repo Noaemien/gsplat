@@ -931,18 +931,7 @@ class Runner:
                     pose_err = F.l1_loss(camtoworlds_gt, camtoworlds)
                     desc += f"| pose_err={pose_err.item():.6f}"
                 print(desc)
-                if _do_profile:
-                    _total = (_t8 - _t0) * 1000
-                    print(f"  PROFILE [{step}] res={height}x{width} gs={len(self.splats['means'])} "
-                          f"dataload={(_t1-_t0)*1000:.1f}ms "
-                          f"to_device={(_t2-_t1)*1000:.1f}ms "
-                          f"forward={(_t3-_t2)*1000:.1f}ms "
-                          f"loss={(_t4-_t3)*1000:.1f}ms "
-                          f"backward={(_t5-_t4)*1000:.1f}ms "
-                          f"log+tb={(_t6-_t5)*1000:.1f}ms "
-                          f"optim={(_t7-_t6)*1000:.1f}ms "
-                          f"strategy={(_t8-_t7)*1000:.1f}ms "
-                          f"total={_total:.1f}ms")
+                # profile print moved to end of loop (after optimizer/strategy)
 
             # write images (gt and render)
             # if world_rank == 0 and step % 800 == 0:
@@ -1160,6 +1149,21 @@ class Runner:
                 )
                 # Update the scene.
                 self.viewer.update(step, num_train_rays_per_step)
+
+            if _do_profile:
+                torch.cuda.synchronize()
+                _t9 = time.time()
+                _total = (_t9 - _t0) * 1000
+                print(f"  PROFILE [{step}] res={height}x{width} gs={len(self.splats['means'])} "
+                      f"dataload={(_t1-_t0)*1000:.1f}ms "
+                      f"to_device={(_t2-_t1)*1000:.1f}ms "
+                      f"forward={(_t3-_t2)*1000:.1f}ms "
+                      f"loss={(_t4-_t3)*1000:.1f}ms "
+                      f"backward={(_t5-_t4)*1000:.1f}ms "
+                      f"log+tb={(_t6-_t5)*1000:.1f}ms "
+                      f"optim={(_t7-_t6)*1000:.1f}ms "
+                      f"strategy={(_t8-_t7)*1000:.1f}ms "
+                      f"total={_total:.1f}ms")
 
     @torch.no_grad()
     def eval(self, step: int, stage: str = "val"):
