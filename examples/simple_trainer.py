@@ -765,7 +765,13 @@ class Runner:
         global_tic = time.time()
         log_every = 50
         log_tic = time.time()
+        _profile_accum = {}  # accumulated timings for profiling
         for step in range(init_step, max_steps):
+            _do_profile = step % log_every == 0
+            if _do_profile:
+                torch.cuda.synchronize()
+                _t0 = time.time()
+
             if not cfg.disable_viewer:
                 while self.viewer.state == "paused":
                     time.sleep(0.01)
@@ -787,6 +793,9 @@ class Runner:
                 trainloader_iter = iter(trainloader)
                 data = next(trainloader_iter)
 
+            if _do_profile:
+                _t1 = time.time()
+
             camtoworlds = camtoworlds_gt = data["camtoworld"].to(device)  # [1, 4, 4]
             Ks = data["K"].to(device)  # [1, 3, 3]
             pixels = data["image"].to(device) / 255.0  # [1, H, W, 3]
@@ -803,6 +812,10 @@ class Runner:
                 depths_gt = data["depths"].to(device)  # [1, M]
 
             height, width = pixels.shape[1:3]
+
+            if _do_profile:
+                torch.cuda.synchronize()
+                _t2 = time.time()
 
             if cfg.pose_noise:
                 camtoworlds = self.pose_perturb(camtoworlds, image_ids)
@@ -829,6 +842,10 @@ class Runner:
                 camera_idcs=data["camera_idx"].to(device),
                 exposure=exposure,
             )
+            if _do_profile:
+                torch.cuda.synchronize()
+                _t3 = time.time()
+
             if renders.shape[-1] == 4:
                 colors, depths = renders[..., 0:3], renders[..., 3:4]
             else:
@@ -892,7 +909,15 @@ class Runner:
             if cfg.scale_reg > 0.0:
                 loss += cfg.scale_reg * torch.exp(self.splats["scales"]).mean()
 
+            if _do_profile:
+                torch.cuda.synchronize()
+                _t4 = time.time()
+
             loss.backward()
+
+            if _do_profile:
+                torch.cuda.synchronize()
+                _t5 = time.time()
 
             if step % log_every == 0:
                 now = time.time()
@@ -906,6 +931,13 @@ class Runner:
                     pose_err = F.l1_loss(camtoworlds_gt, camtoworlds)
                     desc += f"| pose_err={pose_err.item():.6f}"
                 print(desc)
+                if _do_profile:
+                    print(f"  PROFILE [{step}] res={height}x{width} gs={len(self.splats['means'])} "
+                          f"dataload={(_t1-_t0)*1000:.1f}ms "
+                          f"to_device={(_t2-_t1)*1000:.1f}ms "
+                          f"forward={(_t3-_t2)*1000:.1f}ms "
+                          f"loss={(_t4-_t3)*1000:.1f}ms "
+                          f"backward={(_t5-_t4)*1000:.1f}ms")
 
             # write images (gt and render)
             # if world_rank == 0 and step % 800 == 0:
