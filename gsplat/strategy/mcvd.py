@@ -83,6 +83,8 @@ class MCVDStrategy(Strategy):
     key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
     compact_box_beta: float = 0.5
     scoring_threshold_abs: float = 0.05
+    scoring_scale: float = 0.5
+    scoring_sh_degree: int = 1
     optim_step_interval_2: int = 32
     optim_step_interval_3: int = 64
     sh_step_interval: int = 16
@@ -309,17 +311,29 @@ class MCVDStrategy(Strategy):
         if can_batch:
             # --- Batched path: fully vectorized, no per-view Python loop ---
             H, W = sizes[0]
+            H_s = max(1, int(H * self.scoring_scale))
+            W_s = max(1, int(W * self.scoring_scale))
             gt_images = torch.stack(
                 [v["image"].to(device).float() / 255.0 for v in views]
             )  # [K, H, W, 3]
+            # Downsample GT to scoring resolution
+            if H_s != H or W_s != W:
+                gt_images = F.interpolate(
+                    gt_images.permute(0, 3, 1, 2), size=(H_s, W_s),
+                    mode='bilinear', align_corners=False
+                ).permute(0, 2, 3, 1)
             camtoworlds = torch.stack(
                 [v["camtoworld"].to(device) for v in views]
             )  # [K, 4, 4]
             Ks_cam = torch.stack(
                 [v["K"].to(device) for v in views]
             )  # [K, 3, 3]
+            # Scale intrinsics to scoring resolution
+            Ks_s = Ks_cam.clone()
+            Ks_s[:, :2, :] *= self.scoring_scale
             viewmats = torch.linalg.inv(camtoworlds)  # [K, 4, 4]
 
+            scoring_sh = min(self.scoring_sh_degree, sh_degree) if sh_degree is not None else sh_degree
             renders, _, render_info = rasterization(
                 means=params["means"],
                 quats=quats_norm,
@@ -327,15 +341,15 @@ class MCVDStrategy(Strategy):
                 opacities=opacities_sig,
                 colors=colors,
                 viewmats=viewmats,
-                Ks=Ks_cam,
-                width=W,
-                height=H,
-                sh_degree=sh_degree,
+                Ks=Ks_s,
+                width=W_s,
+                height=H_s,
+                sh_degree=scoring_sh,
                 absgrad=False,
                 packed=False,
                 compact_box_beta=self.compact_box_beta,
             )
-            # renders: [K, H, W, 3], render_info keys: [K, N, ...]
+            # renders: [K, H_s, W_s, 3], render_info keys: [K, N, ...]
             all_means2d = render_info[self.key_for_gradient]  # [K, N, 2]
             all_radii = render_info["radii"]  # [K, N, 2]
             all_conics = render_info["conics"]  # [K, N, 3]
@@ -349,7 +363,7 @@ class MCVDStrategy(Strategy):
             from gsplat.cuda._wrapper import loss_map_generation
             masks = loss_map_generation(
                 renders[..., :3], gt_images, baked_grids, self.scoring_threshold_abs
-            )  # [K, H, W] bool
+            )  # [K, H_s, W_s] bool
 
             # 2. Visibility per view [K, N]
             if all_radii.dim() == 3:
@@ -398,7 +412,20 @@ class MCVDStrategy(Strategy):
                 camtoworlds = data["camtoworld"].to(device).unsqueeze(0)
                 Ks_cam = data["K"].to(device).unsqueeze(0)
                 H, W = gt_image.shape[:2]
+                H_s = max(1, int(H * self.scoring_scale))
+                W_s = max(1, int(W * self.scoring_scale))
 
+                # Downsample GT to scoring resolution
+                if H_s != H or W_s != W:
+                    gt_image = F.interpolate(
+                        gt_image.unsqueeze(0).permute(0, 3, 1, 2), size=(H_s, W_s),
+                        mode='bilinear', align_corners=False
+                    ).permute(0, 2, 3, 1).squeeze(0)
+                # Scale intrinsics
+                Ks_s = Ks_cam.clone()
+                Ks_s[:, :2, :] *= self.scoring_scale
+
+                scoring_sh = min(self.scoring_sh_degree, sh_degree) if sh_degree is not None else sh_degree
                 renders, _, render_info = rasterization(
                     means=params["means"],
                     quats=quats_norm,
@@ -406,10 +433,10 @@ class MCVDStrategy(Strategy):
                     opacities=opacities_sig,
                     colors=colors,
                     viewmats=torch.linalg.inv(camtoworlds),
-                    Ks=Ks_cam,
-                    width=W,
-                    height=H,
-                    sh_degree=sh_degree,
+                    Ks=Ks_s,
+                    width=W_s,
+                    height=H_s,
+                    sh_degree=scoring_sh,
                     absgrad=False,
                     packed=False,
                     compact_box_beta=self.compact_box_beta,
@@ -421,7 +448,7 @@ class MCVDStrategy(Strategy):
                     render_info[self.key_for_gradient][0],
                     render_info["radii"][0],
                     render_info["conics"][0],
-                    H, W, N, importance_scores, vcp_scores,
+                    H_s, W_s, N, importance_scores, vcp_scores,
                 )
 
         # Average importance across views
@@ -638,7 +665,18 @@ class MCVDStrategy(Strategy):
             camtoworlds = data["camtoworld"].to(device).unsqueeze(0)
             Ks_cam = data["K"].to(device).unsqueeze(0)
             H, W = gt_image.shape[:2]
+            H_s = max(1, int(H * self.scoring_scale))
+            W_s = max(1, int(W * self.scoring_scale))
 
+            if H_s != H or W_s != W:
+                gt_image = F.interpolate(
+                    gt_image.unsqueeze(0).permute(0, 3, 1, 2), size=(H_s, W_s),
+                    mode='bilinear', align_corners=False
+                ).permute(0, 2, 3, 1).squeeze(0)
+            Ks_s = Ks_cam.clone()
+            Ks_s[:, :2, :] *= self.scoring_scale
+
+            scoring_sh = min(self.scoring_sh_degree, sh_degree) if sh_degree is not None else sh_degree
             renders, _, render_info = rasterization(
                 means=params["means"],
                 quats=quats_norm,
@@ -646,10 +684,10 @@ class MCVDStrategy(Strategy):
                 opacities=opacities_sig,
                 colors=colors,
                 viewmats=torch.linalg.inv(camtoworlds),
-                Ks=Ks_cam,
-                width=W,
-                height=H,
-                sh_degree=sh_degree,
+                Ks=Ks_s,
+                width=W_s,
+                height=H_s,
+                sh_degree=scoring_sh,
                 absgrad=False,
                 packed=False,
                 compact_box_beta=self.compact_box_beta,
@@ -663,7 +701,7 @@ class MCVDStrategy(Strategy):
                 render_info[self.key_for_gradient][0],
                 render_info["radii"][0],
                 render_info["conics"][0],
-                H, W, N, dummy_importance, vcp_scores,
+                H_s, W_s, N, dummy_importance, vcp_scores,
             )
 
         # Min-max normalize VCP scores
