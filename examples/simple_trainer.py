@@ -1494,6 +1494,7 @@ if __name__ == "__main__":
                 ply_steps=[7_000],
                 compact_box_beta=0.5,
                 visible_adam=True,
+                post_processing="bilateral_grid",
                 strategy=MCVDStrategy(
                     verbose=True,
                     refine_stop_iter=5_000,
