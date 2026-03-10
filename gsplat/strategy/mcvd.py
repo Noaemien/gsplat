@@ -46,7 +46,6 @@ class MCVDStrategy(Strategy):
 
     Args:
         num_views_vcd: Number of cameras sampled per VCD/VCP step.
-        tau_binarize: Loss map binarization threshold.
         tau_densify: Minimum importance score to trigger densification.
         tau_prune: Pruning score threshold (normalized to [0, 1]).
         refine_every: Iterations between VCD/VCP evaluations.
@@ -65,7 +64,6 @@ class MCVDStrategy(Strategy):
     """
 
     num_views_vcd: int = 10
-    tau_binarize: float = 0.1
     tau_densify: float = 5.0
     tau_prune: float = 0.9
     refine_every: int = 500
@@ -442,6 +440,7 @@ class MCVDStrategy(Strategy):
                     absgrad=False,
                     packed=False,
                     compact_box_beta=self.compact_box_beta,
+                    cb_tau_alpha=self.cb_tau_alpha,
                 )
                 rendered = renders[0]
 
