@@ -1561,7 +1561,7 @@ if __name__ == "__main__":
             "Gaussian splatting training using multi-view consistent densification and pruning (VCD+VCP).",
             Config(
                 max_steps=7_000,
-                eval_steps=[7_000],
+                eval_steps=[999_999],
                 save_steps=[7_000],
                 ply_steps=[7_000],
                 compact_box_beta=0.5,
