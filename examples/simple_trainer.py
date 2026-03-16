@@ -1172,6 +1172,9 @@ class Runner:
     @torch.no_grad()
     def eval(self, step: int, stage: str = "val"):
         """Entry for evaluation."""
+        if self.psnr is None:
+            print("Skipping evaluation: torchmetrics not available")
+            return
         print("Running evaluation...")
         cfg = self.cfg
         device = self.device
