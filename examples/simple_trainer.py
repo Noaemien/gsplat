@@ -698,6 +698,8 @@ class Runner:
         if self.cfg.post_processing != "bilateral_grid" or self.post_processing_module is None:
             return None
         # self.post_processing_module.grids: (N_frames, 12, L, gH, gW)
+        if not isinstance(frame_indices, torch.Tensor):
+            frame_indices = torch.tensor(frame_indices, dtype=torch.long)
         grids = self.post_processing_module.grids[frame_indices]  # (K, 12, L, gH, gW)
         return grids.mean(dim=2).to(device)  # (K, 12, gH, gW) — average out luma
 
