@@ -874,14 +874,6 @@ class Runner:
                 colors = colors * mask3d
                 pixels = pixels * mask3d
 
-            self.cfg.strategy.step_pre_backward(
-                params=self.splats,
-                optimizers=self.optimizers,
-                state=self.strategy_state,
-                step=step,
-                info=info,
-            )
-
             # loss
             l1loss = F.l1_loss(colors, pixels)
             if cfg.ssim_lambda > 0:
@@ -932,11 +924,31 @@ class Runner:
                 torch.cuda.synchronize()
                 _t4 = time.time()
 
-            loss.backward()
+            # Determine whether backward pass is needed: skip when MCVD
+            # won't step any optimizer and densification is done.
+            _need_backward = True
+            should_step = True
+            should_step_sh = True
+            if isinstance(self.cfg.strategy, MCVDStrategy):
+                should_step, should_step_sh = self.cfg.strategy.should_step_optimizers(step, max_steps)
+                if not should_step and step > self.cfg.strategy.refine_stop_iter:
+                    _need_backward = False
 
-            if _do_profile:
-                torch.cuda.synchronize()
-                _t5 = time.time()
+            if _need_backward:
+                self.cfg.strategy.step_pre_backward(
+                    params=self.splats,
+                    optimizers=self.optimizers,
+                    state=self.strategy_state,
+                    step=step,
+                    info=info,
+                )
+                loss.backward()
+                if _do_profile:
+                    torch.cuda.synchronize()
+                    _t5 = time.time()
+            else:
+                if _do_profile:
+                    _t5 = _t4  # no backward time
 
             if step % log_every == 0:
                 now = time.time()
@@ -1048,7 +1060,7 @@ class Runner:
                 )
 
             # Turn Gradients into Sparse Tensor before running optimizer
-            if cfg.sparse_grad:
+            if _need_backward and cfg.sparse_grad:
                 assert cfg.packed, "Sparse gradients only work with packed mode."
                 gaussian_ids = info["gaussian_ids"]
                 for k in self.splats.keys():
@@ -1062,7 +1074,7 @@ class Runner:
                         is_coalesced=len(Ks) == 1,
                     )
 
-            if cfg.visible_adam:
+            if _need_backward and cfg.visible_adam:
                 gaussian_cnt = self.splats.means.shape[0]
                 if cfg.packed:
                     visibility_mask = torch.zeros_like(
@@ -1076,12 +1088,7 @@ class Runner:
                 torch.cuda.synchronize()
                 _t6 = time.time()
 
-            # optimize (with progressive scheduling for MCVD)
-            should_step = True
-            should_step_sh = True
-            if isinstance(self.cfg.strategy, MCVDStrategy):
-                should_step, should_step_sh = self.cfg.strategy.should_step_optimizers(step, max_steps)
-
+            # optimize (should_step already computed before backward)
             if should_step:
                 sh_interval = (
                     self._sh_update_interval(step, max_steps)
