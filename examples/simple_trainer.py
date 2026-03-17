@@ -336,6 +336,8 @@ class Runner:
     @staticmethod
     def _sh_update_interval(step: int, max_steps: int) -> int:
         """Progressive shN optimizer interval: 16 -> 32 -> 64."""
+        if max_steps <= 0:
+            return 16
         progress = step / max_steps
         if progress < 0.5:
             return 16
