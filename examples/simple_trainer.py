@@ -55,7 +55,7 @@ def pearson_depth_loss(
 
     valid = (rd > 0) & (md > 0)
     if valid.sum() < 10:
-        return torch.tensor(0.0, device=rd.device)
+        return (rd * 0.0).sum()
 
     rd = rd[valid]
     md = md[valid]
@@ -922,9 +922,10 @@ class Runner:
                 ssimloss = torch.zeros(1, device=device)
                 loss = l1loss
             if cfg.depth_loss:
+                depthloss = torch.tensor(0.0, device=device)
                 if "mono_depth" in data:
                     # Dense Pearson correlation depth loss (monocular)
-                    depth_mask = masks.squeeze(-1).bool() if masks is not None else None
+                    depth_mask = masks.bool() if masks is not None else None
                     depthloss = pearson_depth_loss(depths, mono_depth_gt, mask=depth_mask)
                     loss += depthloss * cfg.depth_lambda
                 else:
