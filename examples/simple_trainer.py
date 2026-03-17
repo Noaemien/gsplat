@@ -39,6 +39,37 @@ from gsplat_viewer import GsplatViewer, GsplatRenderTabState
 from nerfview import CameraState, RenderTabState, apply_float_colormap
 
 
+def pearson_depth_loss(
+    rendered_depth: Tensor, mono_depth: Tensor, mask: Optional[Tensor] = None
+) -> Tensor:
+    """Scale/shift-invariant depth loss via Pearson correlation."""
+    rd = rendered_depth.squeeze(-1)  # (B, H, W)
+    md = mono_depth  # (B, H, W)
+
+    if mask is not None:
+        rd = rd[mask]
+        md = md[mask]
+    else:
+        rd = rd.reshape(-1)
+        md = md.reshape(-1)
+
+    valid = (rd > 0) & (md > 0)
+    if valid.sum() < 10:
+        return torch.tensor(0.0, device=rd.device)
+
+    rd = rd[valid]
+    md = md[valid]
+
+    rd_centered = rd - rd.mean()
+    md_centered = md - md.mean()
+
+    cov = (rd_centered * md_centered).mean()
+    rd_std = rd_centered.pow(2).mean().sqrt().clamp(min=1e-6)
+    md_std = md_centered.pow(2).mean().sqrt().clamp(min=1e-6)
+
+    return 1.0 - cov / (rd_std * md_std)
+
+
 @dataclass
 class Config:
     # Disable viewer
@@ -191,6 +222,8 @@ class Config:
     depth_loss: bool = False
     # Weight for depth loss
     depth_lambda: float = 1e-2
+    # Path to vggt_data.npz with dense monocular depth maps (overrides sparse COLMAP depth)
+    depth_npz: Optional[str] = None
 
     # Dump information to tensorboard every this steps
     tb_every: int = 100
