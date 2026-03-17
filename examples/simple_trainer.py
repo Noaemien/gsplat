@@ -413,6 +413,7 @@ class Runner:
             normalize=cfg.normalize_world_space,
             test_every=cfg.test_every,
             load_exposure=cfg.load_exposure,
+            depth_npz=cfg.depth_npz,
         )
         self.trainset = Dataset(
             self.parser,

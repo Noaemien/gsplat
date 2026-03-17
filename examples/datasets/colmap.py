@@ -65,6 +65,7 @@ class Parser:
         normalize: bool = False,
         test_every: int = 8,
         load_exposure: bool = False,
+        depth_npz: Optional[str] = None,
     ):
         self.data_dir = data_dir
         self.factor = factor
@@ -384,6 +385,16 @@ class Parser:
         dists = np.linalg.norm(camera_locations - scene_center, axis=1)
         self.scene_scale = np.max(dists)
 
+        # Load dense monocular depth maps (overrides sparse COLMAP depth)
+        self.mono_depths = None
+        if depth_npz is not None:
+            npz = np.load(depth_npz)
+            self.mono_depths = npz["depth_maps"].astype(np.float32)  # (N, H, W)
+            assert len(self.mono_depths) == len(self.image_names), (
+                f"Mono depth count ({len(self.mono_depths)}) != image count ({len(self.image_names)})"
+            )
+            print(f"[Parser] Loaded {len(self.mono_depths)} mono depth maps from {depth_npz}")
+
 
 class Dataset:
     """A simple dataset class."""
@@ -454,27 +465,36 @@ class Dataset:
             data["exposure"] = torch.tensor(exposure, dtype=torch.float32)
 
         if self.load_depths:
-            # projected points to image plane to get depths
-            worldtocams = np.linalg.inv(camtoworlds)
-            image_name = self.parser.image_names[index]
-            point_indices = self.parser.point_indices[image_name]
-            points_world = self.parser.points[point_indices]
-            points_cam = (worldtocams[:3, :3] @ points_world.T + worldtocams[:3, 3:4]).T
-            points_proj = (K @ points_cam.T).T
-            points = points_proj[:, :2] / points_proj[:, 2:3]  # (M, 2)
-            depths = points_cam[:, 2]  # (M,)
-            # filter out points outside the image
-            selector = (
-                (points[:, 0] >= 0)
-                & (points[:, 0] < image.shape[1])
-                & (points[:, 1] >= 0)
-                & (points[:, 1] < image.shape[0])
-                & (depths > 0)
-            )
-            points = points[selector]
-            depths = depths[selector]
-            data["points"] = torch.from_numpy(points).float()
-            data["depths"] = torch.from_numpy(depths).float()
+            if self.parser.mono_depths is not None:
+                # Dense monocular depth — resize to match image
+                raw_depth = self.parser.mono_depths[index]  # (da3_h, da3_w)
+                h, w = image.shape[:2]
+                mono_depth = cv2.resize(raw_depth, (w, h), interpolation=cv2.INTER_LINEAR)
+                if self.patch_size is not None:
+                    mono_depth = mono_depth[y : y + self.patch_size, x : x + self.patch_size]
+                data["mono_depth"] = torch.from_numpy(mono_depth).float()
+            else:
+                # Sparse COLMAP depth (legacy fallback)
+                worldtocams = np.linalg.inv(camtoworlds)
+                image_name = self.parser.image_names[index]
+                point_indices = self.parser.point_indices[image_name]
+                points_world = self.parser.points[point_indices]
+                points_cam = (worldtocams[:3, :3] @ points_world.T + worldtocams[:3, 3:4]).T
+                points_proj = (K @ points_cam.T).T
+                points = points_proj[:, :2] / points_proj[:, 2:3]  # (M, 2)
+                depths = points_cam[:, 2]  # (M,)
+                # filter out points outside the image
+                selector = (
+                    (points[:, 0] >= 0)
+                    & (points[:, 0] < image.shape[1])
+                    & (points[:, 1] >= 0)
+                    & (points[:, 1] < image.shape[0])
+                    & (depths > 0)
+                )
+                points = points[selector]
+                depths = depths[selector]
+                data["points"] = torch.from_numpy(points).float()
+                data["depths"] = torch.from_numpy(depths).float()
 
         return data
 
