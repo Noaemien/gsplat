@@ -1111,15 +1111,23 @@ class Runner:
                 for optimizer in self.optimizers.values():
                     optimizer.zero_grad(set_to_none=True)
 
-            for optimizer in self.pose_optimizers:
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-            for optimizer in self.app_optimizers:
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-            for optimizer in self.post_processing_optimizers:
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
+            if _need_backward:
+                for optimizer in self.pose_optimizers:
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                for optimizer in self.app_optimizers:
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                for optimizer in self.post_processing_optimizers:
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+            else:
+                for optimizer in self.pose_optimizers:
+                    optimizer.zero_grad(set_to_none=True)
+                for optimizer in self.app_optimizers:
+                    optimizer.zero_grad(set_to_none=True)
+                for optimizer in self.post_processing_optimizers:
+                    optimizer.zero_grad(set_to_none=True)
             for scheduler in schedulers:
                 scheduler.step()
 
@@ -1147,6 +1155,11 @@ class Runner:
                     lr=schedulers[0].get_last_lr()[0],
                 )
             elif isinstance(self.cfg.strategy, MCVDStrategy):
+                # Safe without backward: when step > refine_stop_iter (the only
+                # case _need_backward=False), step_post_backward only runs
+                # _prune_post_refine and _final_vcp_prune — both @torch.no_grad()
+                # and don't read .grad. _update_state (which reads gradients) is
+                # gated on step < refine_stop_iter.
                 self.cfg.strategy.step_post_backward(
                     params=self.splats,
                     optimizers=self.optimizers,
