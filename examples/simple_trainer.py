@@ -100,6 +100,8 @@ class Config:
     sh_degree: int = 3
     # Turn on another SH degree every this steps
     sh_degree_interval: int = 1000
+    # Progressive batched shN updates (Taming 3DGS / FastGS)
+    batched_sh: bool = True
     # Initial opacity of GS
     init_opa: float = 0.1
     # Initial scale of GS
@@ -331,6 +333,17 @@ def create_splats_with_optimizers(
 class Runner:
     """Engine for training and testing."""
 
+    @staticmethod
+    def _sh_update_interval(step: int, max_steps: int) -> int:
+        """Progressive shN optimizer interval: 16 -> 32 -> 64."""
+        progress = step / max_steps
+        if progress < 0.5:
+            return 16
+        elif progress < 0.67:
+            return 32
+        else:
+            return 64
+
     def __init__(
         self, local_rank: int, world_rank, world_size: int, cfg: Config
     ) -> None:
@@ -409,7 +422,7 @@ class Runner:
             opacities_lr=cfg.opacities_lr,
             quats_lr=cfg.quats_lr,
             sh0_lr=cfg.sh0_lr,
-            shN_lr=cfg.shN_lr,
+            shN_lr=cfg.shN_lr * 4 if cfg.batched_sh else cfg.shN_lr,
             scene_scale=self.scene_scale,
             sh_degree=cfg.sh_degree,
             sparse_grad=cfg.sparse_grad,
@@ -1068,9 +1081,17 @@ class Runner:
                 should_step, should_step_sh = self.cfg.strategy.should_step_optimizers(step, max_steps)
 
             if should_step:
+                sh_interval = (
+                    self._sh_update_interval(step, max_steps)
+                    if cfg.batched_sh
+                    else 1
+                )
                 for key, optimizer in self.optimizers.items():
                     if key in ("sh0", "shN") and not should_step_sh:
                         optimizer.zero_grad(set_to_none=True)
+                        continue
+                    # Batched shN: skip step + keep gradients on non-step iterations
+                    if key == "shN" and step % sh_interval != 0:
                         continue
                     if cfg.visible_adam:
                         optimizer.step(visibility_mask)
