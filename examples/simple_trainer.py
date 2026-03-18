@@ -1604,7 +1604,6 @@ def main(local_rank: int, world_rank, world_size: int, cfg: Config):
             runner.run_compression(step=step)
     else:
         runner.train()
-        runner.export_ppisp_reports()
 
     if not cfg.disable_viewer:
         runner.viewer.complete()
